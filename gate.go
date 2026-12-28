@@ -162,7 +162,7 @@ func skipText(s string, i int) (end int, ok bool) {
 		return i, true
 	}
 	name := i > 0 && s[i-1] == '.'
-	if i > 0 && !strings.ContainsRune(" \t\r\n{}()[]=~!<>&|^,", rune(s[i-1])) && !(name && s[i] == '"') {
+	if i > 0 && !strings.ContainsRune(" \t\r\n{}()=~!<>&|^,", rune(s[i-1])) && !(name && s[i] == '"') {
 		return 0, false
 	}
 	if s[i] == '`' {

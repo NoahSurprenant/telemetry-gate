@@ -80,7 +80,7 @@ func TestEnforceSelectorsRefusesWhatCouldHideASelector(t *testing.T) {
 func TestViewerLoki(t *testing.T) {
 	const in = `k8s_namespace_name=~"` + grifPattern + `"`
 	const cluster = `namespace=~"` + grifPattern + `"`
-	const edge = `{service_name="traefik"} | KubernetesIngressRouteNamespace=~"^(?:` + grifPattern + `)$"`
+	const edge = `{service_name="traefik"} | KubernetesIngressRouteNamespace=~"^(?:` + grifPattern + `)$" |= ""`
 	for _, c := range []struct {
 		path, param, value, wantPath, want string
 	}{
@@ -424,7 +424,7 @@ func TestViewersPatternMayHaveItsOwnAnchors(t *testing.T) {
 		t.Errorf("edge metrics: %s", edge.matchers[0])
 	}
 	// Loki matches a label filter's alternation anywhere in the value unless it is anchored
-	if !strings.HasSuffix(edge.stage, `=~"^(?:grif-(prod|test))$"`) {
+	if !strings.HasSuffix(edge.stage, `=~"^(?:grif-(prod|test))$" |= ""`) {
 		t.Errorf("edge stage: %s", edge.stage)
 	}
 }
@@ -441,6 +441,67 @@ func TestViewerTempoLooksUpAttributesNamedLikeAScope(t *testing.T) {
 		*requests = nil
 		if w := get(h, "/api/v2/search/tag/"+tag+"/values", grafanaIP, nil); w.Code != 400 || len(*requests) != 0 {
 			t.Errorf("%s: %d", tag, w.Code)
+		}
+	}
+}
+
+func TestEnforceTraceQLRefusesWhatItDoesntKnow(t *testing.T) {
+	for _, q := range []string{
+		`{ true) || (true }`, `{ (true }`, `{ true) }`, `{ )( }`,
+		"{ span.a[` != nil ) } || { (true || span.a[` != nil }",
+		"{ span.a]` != nil ) } || { (true || span.a]` != nil }",
+		"{ span.a@` = 1 }", `{ span.a"b" = 1 }`, `{ span."a\" = 1 ) } || { (true || span."a\"" = 1 }`, "{ span.`a` = 1 }", "{ span.é` = 1 }",
+	} {
+		if got, err := EnforceTraceQL(q, "grif-test"); err == nil {
+			t.Errorf("%q: want refused, got %s", q, got)
+		}
+	}
+	for _, q := range []string{
+		`{(span.http.route != nil || span.grif.request-kind != nil) && status=error && duration>=250ms} | select(span.http.route, name)`,
+		"{name=~\"GET .*\\\\d\\\"\" && .http.status_code >= 500 && !(kind = server) && span:id != `x`}",
+		`{resource.service.name="a" && span."a b"=-1.5 && nestedSetParent<0 && duration > 1.5s && name !~ "x"}`,
+	} {
+		if _, err := EnforceTraceQL(q, "grif-test"); err != nil {
+			t.Errorf("%s: %v", q, err)
+		}
+	}
+}
+
+func TestFilterSearchDropsSpansOfOtherServices(t *testing.T) {
+	const service = `"attributes":[{"key":"service.name","value":{"stringValue":"%"}}]`
+	mine, other := strings.Replace(service, "%", "grif-test", 1), strings.Replace(service, "%", "eros", 1)
+	var body map[string]any
+	if err := json.Unmarshal([]byte(`{"traces":[
+		{"traceID":"1","spanSet":{"matched":3,"spans":[{"spanID":"keep",`+mine+`},{"spanID":"other",`+other+`},{"spanID":"unsaid"}]},
+		 "spanSets":[{"matched":1,"spans":[{"spanID":"other",`+other+`}]},{"matched":1,"spans":[{"spanID":"keep",`+mine+`}]}]},
+		{"traceID":"2","spanSets":[{"spans":[{"spanID":"other",`+other+`}]}]}]}`), &body); err != nil {
+		t.Fatal(err)
+	}
+	FilterSearch(body, "grif-test")
+	out, _ := json.Marshal(body)
+	if s := string(out); strings.Contains(s, "eros") || strings.Contains(s, "unsaid") || strings.Contains(s, `"2"`) || strings.Count(s, "keep") != 2 {
+		t.Errorf("%s", s)
+	}
+}
+
+func TestTheEdgesStageCantBeWidened(t *testing.T) {
+	// "| label=~x or other=y" is one filter in LogQL; after a line filter an "or" takes only another string to match
+	scope := testViewer(t).scopes["edge"]
+	got, _, err := enforceSelectors(`{} or service_name="traefik"`, scope.selector, scope.stage)
+	if err != nil || !strings.Contains(got, `)$" |= "" or service_name`) {
+		t.Errorf("%s %v", got, err)
+	}
+}
+
+func TestNewViewerRefusesAnchorsInside(t *testing.T) {
+	for _, pattern := range []string{"^grif-prod$|^grif-test$", "grif-(prod$|test)", `grif-\bprod`} {
+		if _, err := newViewer(pattern); err == nil {
+			t.Errorf("%s: want refused", pattern)
+		}
+	}
+	for _, pattern := range []string{"^grif-(prod|test)$", "grif-[^x]+"} {
+		if _, err := newViewer(pattern); err != nil {
+			t.Errorf("%s: %v", pattern, err)
 		}
 	}
 }

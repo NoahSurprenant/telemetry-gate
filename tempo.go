@@ -196,7 +196,7 @@ func enforceTraceQL(query, condition string) (string, error) {
 		return "", errTraceQL
 	}
 	filter, rest := strings.TrimSpace(query[1:end]), query[end+1:]
-	bare, ok := outsideStrings(filter)
+	bare, ok := knownTraceQL(filter)
 	if !ok || outsideSpan.MatchString(bare) {
 		return "", errTraceQL
 	}
@@ -222,6 +222,64 @@ func enforceTraceQL(query, condition string) (string, error) {
 	return out, nil
 }
 
+// knownTraceQL reads a spanset's filter as Tempo does and answers it without its strings' contents; not ok for anything
+// it doesn't know. The filter goes between parentheses of the gate's own, so its must balance, and a string or a name
+// read otherwise than Tempo reads it could hide one, or a brace. So this lists what a filter may be made of rather than
+// what it may not: spaces, balanced parentheses, operators, strings, and words (names, numbers, durations) of plain
+// characters, each ending at one of the others. A name's part may be quoted (span."a b"), without escapes.
+func knownTraceQL(filter string) (string, bool) {
+	const spaces, operators = " \t\r\n", "=!<>&|~+-*/%^"
+	word := func(c byte) bool {
+		return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '.' || c == ':'
+	}
+	var bare strings.Builder
+	depth := 0
+	for i := 0; i < len(filter); i++ {
+		c := filter[i]
+		switch {
+		case c == '(':
+			depth++
+		case c == ')':
+			if depth--; depth < 0 {
+				return "", false
+			}
+		case c == '"' || c == '`':
+			end, ok := skipText(filter, i)
+			if !ok {
+				return "", false
+			}
+			bare.WriteByte(c)
+			i = end
+		case word(c):
+			for ; i < len(filter) && (word(filter[i]) || filter[i] == '-'); i++ {
+				bare.WriteByte(filter[i])
+				if filter[i] == '.' && i+1 < len(filter) && filter[i+1] == '"' {
+					end, ok := skipText(filter, i+1)
+					if !ok {
+						return "", false
+					}
+					bare.WriteString(`""`)
+					i = end
+				}
+			}
+			if i < len(filter) && !strings.ContainsRune(spaces+"()=!<>&|~", rune(filter[i])) {
+				return "", false
+			}
+			i--
+			continue
+		case strings.IndexByte(spaces, c) >= 0:
+		case strings.IndexByte(operators, c) >= 0:
+			if _, ok := skipText(filter, i); !ok {
+				return "", false
+			}
+		default:
+			return "", false
+		}
+		bare.WriteByte(c)
+	}
+	return bare.String(), depth == 0
+}
+
 // FilterSearch keeps what a search may say about other services: a trace's root is named only when it is the
 // tenant's, and the per-service counts keep the tenant's (a root or a count of the related services' may be another
 // request's). The matched spans are the tenant's already. False when the answer isn't a search's.
@@ -236,11 +294,13 @@ func filterSearch(body map[string]any, mine func(service string) bool) bool {
 		_, has := body["traces"]
 		return !has
 	}
+	kept := make([]any, 0, len(traces))
 	for _, t := range traces {
 		trace, ok := t.(map[string]any)
-		if !ok {
+		if !ok || !keepMatched(trace, mine) {
 			continue
 		}
+		kept = append(kept, t)
 		if root, _ := trace["rootServiceName"].(string); !mine(root) {
 			delete(trace, "rootServiceName")
 			delete(trace, "rootTraceName")
@@ -253,7 +313,50 @@ func filterSearch(body map[string]any, mine func(service string) bool) bool {
 			}
 		}
 	}
+	body["traces"] = kept
 	return true
+}
+
+// keepMatched drops a found trace's matched spans that aren't the tenant's; false when that leaves none of those it
+// had. The query matches no others: this holds should one ever get past it. Tempo names the service on every span,
+// because the enforced condition asks for it; a span without it is dropped.
+func keepMatched(trace map[string]any, mine func(service string) bool) bool {
+	had, left := false, false
+	filter := func(set any) bool {
+		m, _ := set.(map[string]any)
+		spans, _ := m["spans"].([]any)
+		if len(spans) == 0 {
+			return true
+		}
+		had = true
+		spans = slices.DeleteFunc(spans, func(s any) bool {
+			span, _ := s.(map[string]any)
+			attributes, _ := span["attributes"].([]any)
+			said := false
+			for _, a := range attributes {
+				attribute, _ := a.(map[string]any)
+				if attribute["key"] != "service.name" {
+					continue
+				}
+				value, _ := attribute["value"].(map[string]any)
+				if service, _ := value["stringValue"].(string); !mine(service) {
+					return true
+				}
+				said = true
+			}
+			return !said
+		})
+		m["spans"] = spans
+		left = left || len(spans) > 0
+		return len(spans) > 0
+	}
+	if set, ok := trace["spanSet"]; ok && !filter(set) {
+		delete(trace, "spanSet")
+	}
+	if sets, ok := trace["spanSets"].([]any); ok {
+		trace["spanSets"] = slices.DeleteFunc(sets, func(s any) bool { return !filter(s) })
+	}
+	return left || !had
 }
 
 // FilterTrace keeps a trace's resource spans whose service.name is the tenant, and of the related services' spans

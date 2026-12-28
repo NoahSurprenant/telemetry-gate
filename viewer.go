@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strings"
 
@@ -52,6 +53,9 @@ func newViewer(pattern string) (*Viewer, error) {
 	if err != nil {
 		return nil, err
 	}
+	if parsed, err := syntax.Parse(pattern, syntax.Perl); err != nil || anchored(parsed) {
+		return nil, errors.New("the tenants' pattern has an anchor inside: write it without any")
+	}
 	if tenants.MatchString("") {
 		return nil, errors.New("the tenants' pattern matches the empty string, so everything without a tenant")
 	}
@@ -75,10 +79,20 @@ func newViewer(pattern string) (*Viewer, error) {
 	v.scopes["edge"] = viewScope{
 		matchers: []*labels.Matcher{service},
 		selector: `service_name="traefik"`,
-		// Anchored: Loki may turn a label filter's alternation into plain "contains" checks
-		stage: " | KubernetesIngressRouteNamespace=~" + quote("^(?:"+pattern+")$"),
+		// Anchored: Loki may turn a label filter's alternation into plain "contains" checks. The line filter after it
+		// matches every line, and ends it: "| a=~b or c=d" is one label filter, so an "or" would widen it.
+		stage: " | KubernetesIngressRouteNamespace=~" + quote("^(?:"+pattern+")$") + ` |= ""`,
 	}
 	return v, nil
+}
+
+// anchored says whether a regexp has an anchor (or a word boundary) anywhere.
+func anchored(re *syntax.Regexp) bool {
+	switch re.Op {
+	case syntax.OpBeginLine, syntax.OpEndLine, syntax.OpBeginText, syntax.OpEndText, syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+		return true
+	}
+	return slices.ContainsFunc(re.Sub, anchored)
 }
 
 // scope splits /<scope>/<path>; a 404 for no such scope.

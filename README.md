@@ -84,4 +84,6 @@ One selector can't ask for "either label", so each way telemetry names its tenan
 
 Every stream selector of a LogQL query is narrowed: outside strings a brace is always a selector's. Comments are refused
 (on every port, in TraceQL too: the backends skip them, quotes included, so one could hide a brace).
+A TraceQL filter, on every port, may hold only what the gate reads as Tempo does (balanced parentheses, operators, strings,
+plain names and values), and a search answer keeps only matched spans whose service is the caller's to read.
 Attribute values ignore the query's other filters: Tempo leaves out what it can't use of them, so only the tenants' is sent.
