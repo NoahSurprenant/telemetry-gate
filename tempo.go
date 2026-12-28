@@ -133,6 +133,14 @@ func checkRelated(related Related, namespaces *regexp.Regexp) error {
 
 // filter reads the upstream's JSON answer and sends it on after keep; keep false is a 404.
 func (t *Tempo) filter(w http.ResponseWriter, r *http.Request, tenant, path string, query map[string][]string, keep func(map[string]any) bool) {
+	t.filterAs(w, r, tenant, path, query, keep, func(w http.ResponseWriter, body map[string]any) error {
+		w.Header().Set("Content-Type", "application/json")
+		return json.NewEncoder(w).Encode(body)
+	})
+}
+
+// filterAs is filter with the answer written by write.
+func (t *Tempo) filterAs(w http.ResponseWriter, r *http.Request, tenant, path string, query map[string][]string, keep func(map[string]any) bool, write func(http.ResponseWriter, map[string]any) error) {
 	resp, err := t.fetch(r, path, query)
 	if err != nil {
 		t.Log.Error("upstream", "tenant", tenant, "path", path, "error", err)
@@ -159,8 +167,9 @@ func (t *Tempo) filter(w http.ResponseWriter, r *http.Request, tenant, path stri
 		return
 	}
 	t.Log.Info("passed", "tenant", tenant, "path", path, "status", http.StatusOK)
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(body)
+	if err := write(w, body); err != nil {
+		t.Log.Error("answer", "tenant", tenant, "path", path, "error", err)
+	}
 }
 
 var (
@@ -175,6 +184,11 @@ var (
 // tenant's spans only. The query is one spanset filter (no structural or spanset operators: braces only around it and
 // in strings), with no trace-level intrinsics or parent scope, optionally followed by | select(attributes).
 func EnforceTraceQL(query, tenant string) (string, error) {
+	return enforceTraceQL(query, "resource.service.name = "+quote(tenant))
+}
+
+// enforceTraceQL is EnforceTraceQL with the condition every matched span must meet.
+func enforceTraceQL(query, condition string) (string, error) {
 	query = strings.TrimSpace(query)
 	end, ok := scanBraces(query)
 	if !ok {
@@ -189,7 +203,7 @@ func EnforceTraceQL(query, tenant string) (string, error) {
 	if m == nil {
 		return "", errTraceQL
 	}
-	enforced := "resource.service.name = " + quote(tenant)
+	enforced := condition
 	if filter != "" {
 		enforced += " && (" + filter + ")"
 	}
@@ -211,6 +225,11 @@ func EnforceTraceQL(query, tenant string) (string, error) {
 // tenant's, and the per-service counts keep the tenant's (a root or a count of the related services' may be another
 // request's). The matched spans are the tenant's already. False when the answer isn't a search's.
 func FilterSearch(body map[string]any, tenant string) bool {
+	return filterSearch(body, func(service string) bool { return service == tenant })
+}
+
+// filterSearch is FilterSearch for the services mine accepts.
+func filterSearch(body map[string]any, mine func(service string) bool) bool {
 	traces, ok := body["traces"].([]any)
 	if !ok {
 		_, has := body["traces"]
@@ -221,13 +240,13 @@ func FilterSearch(body map[string]any, tenant string) bool {
 		if !ok {
 			continue
 		}
-		if trace["rootServiceName"] != tenant {
+		if root, _ := trace["rootServiceName"].(string); !mine(root) {
 			delete(trace, "rootServiceName")
 			delete(trace, "rootTraceName")
 		}
 		if stats, ok := trace["serviceStats"].(map[string]any); ok {
 			for service := range stats {
-				if service != tenant {
+				if !mine(service) {
 					delete(stats, service)
 				}
 			}
@@ -256,12 +275,17 @@ func FilterTrace(body map[string]any, tenant string, related Related, hosts map[
 		return false
 	}
 	resources, _ := trace["resourceSpans"].([]any)
+	mine := func(service string) bool { return service == tenant }
 	if len(related.Edge) == 0 && len(related.Downstream) == 0 {
-		return keepResources(trace, resources, tenant, Related{}, nil)
+		return keepResources(trace, resources, mine, Related{}, nil)
 	}
-
-	g := indexSpans(resources, related)
 	shown := map[string]bool{}
+	indexSpans(resources, related).showRelated(shown, tenant, related, hosts)
+	return keepResources(trace, resources, mine, related, shown)
+}
+
+// showRelated marks the related services' spans that belong to the tenant's requests, as FilterTrace says.
+func (g spanGraph) showRelated(shown map[string]bool, tenant string, related Related, hosts map[string]bool) {
 
 	// Edge: up from each of the tenant's spans through edge spans, each one shown while it leads to no other app,
 	// unless the chain sits under another service's span; then their edge descendants that lead to no other app
@@ -324,8 +348,6 @@ func FilterTrace(body map[string]any, tenant string, related Related, hosts map[
 		}
 		return caller == "" || caller == tenant
 	})
-
-	return keepResources(trace, resources, tenant, related, shown)
 }
 
 // maxEdgeChain caps the edge spans walked up from one of the tenant's spans: a real chain (Cloudflare's, then
@@ -486,14 +508,14 @@ func (g spanGraph) descend(queue []string, shown map[string]bool, take func(chil
 	}
 }
 
-// keepResources keeps the tenant's resource spans whole and, of the related services', the shown spans; false when
+// keepResources keeps the tenant's (mine) resource spans whole and, of the related services', the shown spans; false when
 // the tenant has none.
-func keepResources(trace map[string]any, resources []any, tenant string, related Related, shown map[string]bool) bool {
+func keepResources(trace map[string]any, resources []any, mine func(service string) bool, related Related, shown map[string]bool) bool {
 	var kept []any
 	hasTenant := false
 	for _, rs := range resources {
 		switch service := serviceName(rs); {
-		case service == tenant:
+		case mine(service):
 			hasTenant = true
 			kept = append(kept, rs)
 		case related.Edge[service] || related.Downstream[service]:

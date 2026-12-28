@@ -40,6 +40,12 @@ func main() {
 		edgeServices  = flag.String("edge-services", env("EDGE_SERVICES", ""), "comma-separated service.names in front of the tenants (ingress, CDN) whose spans a trace keeps where the tenant's sit under them")
 		downstream    = flag.String("downstream-services", env("DOWNSTREAM_SERVICES", ""), "comma-separated service.names the tenants call (a gateway) whose spans a trace keeps under the tenant's")
 		caller        = flag.String("downstream-caller-attribute", env("DOWNSTREAM_CALLER_ATTRIBUTE", ""), "the attribute a downstream service's span names its caller by (ex. grunt.api_key); its spans are kept from one naming the tenant")
+		viewTenants   = flag.String("viewer-tenants", env("VIEWER_TENANTS", ""), "regexp of the tenants a viewer (Grafana) may read, on the viewer ports; unset turns those off")
+		viewSelector  = flag.String("viewer-pod-selector", env("VIEWER_POD_SELECTOR", "app.kubernetes.io/name=grafana"), "label selector a viewer's pod must match")
+		viewNamespace = flag.String("viewer-namespaces", env("VIEWER_NAMESPACES", "^monitoring$"), "regexp a viewer's namespace must match")
+		viewLoki      = flag.String("viewer-loki-listen", ":3101", "where the viewer's Loki side listens")
+		viewProm      = flag.String("viewer-prometheus-listen", ":9091", "where the viewer's Prometheus side listens")
+		viewTempo     = flag.String("viewer-tempo-listen", ":3201", "where the viewer's Tempo side listens")
 		apiServer     = flag.String("api-server", env("KUBERNETES_API", "https://kubernetes.default.svc"), "the Kubernetes API")
 	)
 	flag.Parse()
@@ -74,6 +80,31 @@ func main() {
 		{*lokiAddr, *lokiURL, func(u *url.URL) http.Handler { return &Loki{Gate: g(u), Label: *label} }},
 		{*promAddr, *prometheusURL, func(u *url.URL) http.Handler { return &Prometheus{Gate: g(u), Label: *label} }},
 		{*tempoAddr, *tempoURL, func(u *url.URL) http.Handler { return &Tempo{Gate: g(u), Related: related, Hosts: hosts} }},
+	}
+
+	if *viewTenants != "" {
+		viewer, err := newViewer(*viewTenants)
+		if err != nil {
+			log.Error("bad -viewer-tenants", "error", err)
+			os.Exit(2)
+		}
+		if err := checkRelated(related, viewer.tenants); err != nil {
+			log.Error("bad -edge-services or -downstream-services", "error", err)
+			os.Exit(2)
+		}
+		namespaces, err := regexp.Compile(*viewNamespace)
+		if err != nil {
+			log.Error("bad -viewer-namespaces", "error", err)
+			os.Exit(2)
+		}
+		grafana := newPodResolver(*apiServer, *viewSelector, namespaces, kube, token)
+		vg := func(u *url.URL) Gate { return Gate{Upstream: u, Client: client, Tenants: grafana, Log: log} }
+		sides = append(sides,
+			side{*viewLoki, *lokiURL, func(u *url.URL) http.Handler { return &ViewerLoki{Gate: vg(u), Viewer: viewer} }},
+			side{*viewProm, *prometheusURL, func(u *url.URL) http.Handler { return &ViewerPrometheus{Gate: vg(u), Viewer: viewer} }},
+			side{*viewTempo, *tempoURL, func(u *url.URL) http.Handler {
+				return &ViewerTempo{Tempo: Tempo{Gate: vg(u), Related: related, Hosts: hosts}, Viewer: viewer}
+			}})
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

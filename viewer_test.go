@@ -1,0 +1,361 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"regexp"
+	"strings"
+	"testing"
+
+	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+)
+
+const grifPattern = "grif-(prod|staging|test|pr-[0-9]+)"
+
+const grafanaIP = "10.0.0.9"
+
+func testViewer(t *testing.T) *Viewer {
+	t.Helper()
+	v, err := newViewer(grifPattern)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func viewerGate(u *url.URL) Gate { return gate(u, fixedTenants{grafanaIP: "monitoring"}) }
+
+func TestNewViewerRefusesAPatternThatMatchesNoTenant(t *testing.T) {
+	for _, pattern := range []string{"", ".*", "(grif-prod)?", "grif-prod|", "("} {
+		if _, err := newViewer(pattern); err == nil {
+			t.Errorf("%q: want refused", pattern)
+		}
+	}
+}
+
+func TestViewerMatchesWholeTenantNames(t *testing.T) {
+	v := testViewer(t)
+	for name, want := range map[string]bool{"grif-prod": true, "grif-pr-12": true, "xgrif-prod": false, "grif-prod-evil": false, "eros": false, "": false} {
+		if v.tenants.MatchString(name) != want {
+			t.Errorf("%s: want %v", name, want)
+		}
+	}
+}
+
+func TestEnforceSelectorsNarrowsEveryStreamSelector(t *testing.T) {
+	for in, want := range map[string]string{
+		`{a="b"}`: `{M, a="b"}S`,
+		`{}`:      `{M}S`,
+		` { } `:   `{M}S`,
+		`sum by (level) (count_over_time({a="b"} |= "x" [1s]))`: `sum by (level) (count_over_time({M, a="b"}S |= "x" [1s]))`,
+		`rate({a="b"}[1m]) / rate({c="d"}[1m])`:                 `rate({M, a="b"}S[1m]) / rate({M, c="d"}S[1m])`,
+		`{a="}"} | line_format "{{.x}} \" {"`:                   `{M, a="}"}S | line_format "{{.x}} \" {"`,
+		"{a=`}{`} |= `\"{` | json":                              "{M, a=`}{`}S |= `\"{` | json",
+		`vector(1)+vector(1)`:                                   `vector(1)+vector(1)`,
+	} {
+		got, _, err := enforceSelectors(in, "M", "S")
+		if err != nil {
+			t.Errorf("%s: %v", in, err)
+		} else if got != want {
+			t.Errorf("%s:\n got %s\nwant %s", in, got, want)
+		}
+	}
+}
+
+func TestEnforceSelectorsRefusesWhatCouldHideASelector(t *testing.T) {
+	for _, q := range []string{
+		`{a="b"`, `{a="b}`, `}{a="b"}`, `{a={}}`, `{a="b"} # {`, "{a=\"b\" # }\n}", `{a="b"} |= "open`, "{a=\"b\"} |= `open",
+		"{a=\"b\"} |= \"x\n\" or {c=\"d\"}", "{a=\"x\ny\"}",
+	} {
+		if got, _, err := enforceSelectors(q, "M", ""); err == nil {
+			t.Errorf("%q: want refused, got %s", q, got)
+		}
+	}
+}
+
+func TestViewerLoki(t *testing.T) {
+	const in = `k8s_namespace_name=~"` + grifPattern + `"`
+	const cluster = `namespace=~"` + grifPattern + `"`
+	const edge = `{service_name="traefik"} | KubernetesIngressRouteNamespace=~"` + grifPattern + `"`
+	for _, c := range []struct {
+		path, param, value, wantPath, want string
+	}{
+		{"/app/loki/api/v1/query_range", "query", `{a="b"}`, "/loki/api/v1/query_range", `{` + in + `, a="b"}`},
+		{"/cluster/loki/api/v1/query", "query", `rate({a="b"}[1m])`, "/loki/api/v1/query", `rate({` + cluster + `, a="b"}[1m])`},
+		{"/edge/loki/api/v1/query_range", "query", `{}`, "/loki/api/v1/query_range", edge},
+		{"/app/loki/api/v1/query", "query", `vector(1)+vector(1)`, "/loki/api/v1/query", `vector(1)+vector(1)`},
+		{"/app/loki/api/v1/labels", "", "", "/loki/api/v1/labels", `{` + in + `}`},
+		{"/app/loki/api/v1/labels", "query", "", "/loki/api/v1/labels", `{` + in + `}`},
+		{"/cluster/loki/api/v1/label/pod/values", "query", `{app="x"}`, "/loki/api/v1/label/pod/values", `{` + cluster + `, app="x"}`},
+		{"/edge/loki/api/v1/label/pod/values", "", "", "/loki/api/v1/label/pod/values", `{service_name="traefik"}`},
+		{"/app/loki/api/v1/index/stats", "query", `{a="b"}`, "/loki/api/v1/index/stats", `{` + in + `, a="b"}`},
+		{"/app/loki/api/v1/index/volume_range", "", "", "/loki/api/v1/index/volume_range", `{` + in + `}`},
+		{"/edge/loki/api/v1/detected_fields", "query", `{}`, "/loki/api/v1/detected_fields", edge},
+	} {
+		u, requests := upstream(t, 200, `{}`)
+		values := url.Values{"start": {"1"}, "evil": {"1"}}
+		if c.param != "" {
+			values.Set(c.param, c.value)
+		}
+		w := get(&ViewerLoki{viewerGate(u), testViewer(t)}, c.path, grafanaIP, values)
+		if w.Code != 200 || len(*requests) != 1 {
+			t.Errorf("%s: %d %s", c.path, w.Code, w.Body)
+			continue
+		}
+		got := (*requests)[0]
+		if got.URL.Path != c.wantPath || got.URL.Query().Get("query") != c.want || got.URL.Query().Has("evil") {
+			t.Errorf("%s: upstream got %s\n%s\nwant %s", c.path, got.URL.Path, got.URL.Query().Get("query"), c.want)
+		}
+	}
+}
+
+func TestViewerLokiNarrowsEveryMatch(t *testing.T) {
+	u, requests := upstream(t, 200, `{}`)
+	get(&ViewerLoki{viewerGate(u), testViewer(t)}, "/app/loki/api/v1/series", grafanaIP,
+		url.Values{"match[]": {`{a="b"}`, `{c="d"}`}, "match": {`{x="y"}`}})
+	got := (*requests)[0].URL.Query()
+	if len(got["match[]"]) != 2 || got.Has("match") {
+		t.Fatalf("got %v", got)
+	}
+	for _, m := range got["match[]"] {
+		if !strings.HasPrefix(m, `{k8s_namespace_name=~"`+grifPattern+`", `) {
+			t.Errorf("not narrowed: %s", m)
+		}
+	}
+}
+
+func TestViewerRefuses(t *testing.T) {
+	u, requests := upstream(t, 200, `{}`)
+	g, v := viewerGate(u), testViewer(t)
+	loki, prom, tempo := &ViewerLoki{g, v}, &ViewerPrometheus{g, v}, &ViewerTempo{Tempo{Gate: g}, v}
+	for _, c := range []struct {
+		h      http.Handler
+		path   string
+		values url.Values
+		remote string
+		want   int
+	}{
+		{loki, "/loki/api/v1/query", url.Values{"query": {`{a="b"}`}}, grafanaIP, 404},
+		{loki, "/other/loki/api/v1/query", url.Values{"query": {`{a="b"}`}}, grafanaIP, 404},
+		{loki, "/app/loki/api/v1/tail", url.Values{"query": {`{a="b"}`}}, grafanaIP, 404},
+		{loki, "/app/config", nil, grafanaIP, 404},
+		{loki, "/app/loki/api/v1/label/../values", nil, grafanaIP, 404},
+		{loki, "/edge/loki/api/v1/index/volume", url.Values{"query": {`{a="b"}`}}, grafanaIP, 404},
+		{loki, "/app/loki/api/v1/labels", url.Values{"query": {`vector(1)`}}, grafanaIP, 400},
+		{loki, "/app/loki/api/v1/query", url.Values{"query": {`{a="b"} # {`}}, grafanaIP, 400},
+		{loki, "/app/loki/api/v1/query", url.Values{"query": {`{a="b"}`}}, "10.0.0.1", 403},
+		{prom, "/app/api/v1/rules", nil, grafanaIP, 404},
+		{prom, "/app/api/v1/admin/tsdb/snapshot", nil, grafanaIP, 404},
+		{prom, "/app/federate", nil, grafanaIP, 404},
+		{prom, "/app/api/v1/query", url.Values{"query": {`up{`}}, grafanaIP, 400},
+		{prom, "/app/api/v1/series", url.Values{"match[]": {`rate(up[5m])`}}, grafanaIP, 400},
+		{prom, "/app/api/v1/query", url.Values{"query": {`up`}}, "10.0.0.1", 403},
+		{tempo, "/api/metrics/query_range", url.Values{"q": {`{} | rate()`}}, grafanaIP, 404},
+		{tempo, "/api/v2/search/tag/a/b/values", nil, grafanaIP, 404},
+		{tempo, "/api/v2/search/tag/../values", nil, grafanaIP, 404},
+		{tempo, "/api/v2/search/tag/trace:rootService/values", nil, grafanaIP, 400},
+		{tempo, "/api/v2/search/tag/rootServiceName/values", nil, grafanaIP, 400},
+		{tempo, "/api/search", url.Values{"q": {`{} && {}`}}, grafanaIP, 400},
+		{tempo, "/api/search", url.Values{"q": {`{}`}}, "10.0.0.1", 403},
+		{tempo, "/api/echo", nil, "10.0.0.1", 403},
+	} {
+		if w := get(c.h, c.path, c.remote, c.values); w.Code != c.want {
+			t.Errorf("%s from %s: %d, want %d", c.path, c.remote, w.Code, c.want)
+		}
+	}
+	if len(*requests) != 0 {
+		t.Errorf("%d requests reached the backend", len(*requests))
+	}
+}
+
+func TestViewerPrometheus(t *testing.T) {
+	v := testViewer(t)
+	u, requests := upstream(t, 200, `{}`)
+	h := &ViewerPrometheus{viewerGate(u), v}
+	for _, c := range []struct{ scope, label, value string }{
+		{"app", "k8s_namespace_name", grifPattern},
+		{"cluster", "namespace", grifPattern},
+		{"edge", "service", "(?:" + grifPattern + ")-.+@kubernetescrd"},
+	} {
+		for path, values := range map[string]url.Values{
+			"query":            {"query": {`sum(rate(x[5m])) / y{service="z"} or {__name__=~".+"}`}},
+			"query_exemplars":  {"query": {`rate(x_bucket[5m])`}},
+			"labels":           {},
+			"label/pod/values": {"match[]": {"", "{}", `x{a="b"}`, `{"utf8.name"}`}},
+			"series":           {"match[]": {`x`, `{__name__=~"a.*"}`}},
+		} {
+			*requests = nil
+			w := call(h, "POST", "/"+c.scope+"/api/v1/"+path, grafanaIP, values)
+			if w.Code != 200 || len(*requests) != 1 {
+				t.Errorf("%s %s: %d %s", c.scope, path, w.Code, w.Body)
+				continue
+			}
+			got := (*requests)[0]
+			sent := append(got.URL.Query()["query"], got.URL.Query()["match[]"]...)
+			if got.URL.Path != "/api/v1/"+path || len(sent) < 1 || len(sent) < len(values["match[]"]) {
+				t.Errorf("%s: upstream got %s", path, got.URL)
+			}
+			for _, q := range sent {
+				for _, matchers := range selectorsOf(t, q) {
+					found := false
+					for _, m := range matchers {
+						found = found || m.Name == c.label && m.Type.String() == "=~" && m.Value == c.value
+					}
+					if !found {
+						t.Errorf("%s %s: a selector isn't narrowed: %s", c.scope, path, q)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestViewerPrometheusTellsNoMetadata(t *testing.T) {
+	u, requests := upstream(t, 200, `{"data":{"secret_metric":[]}}`)
+	w := get(&ViewerPrometheus{viewerGate(u), testViewer(t)}, "/app/api/v1/metadata", grafanaIP, nil)
+	if w.Code != 200 || strings.Contains(w.Body.String(), "secret") || len(*requests) != 0 {
+		t.Errorf("%d %s", w.Code, w.Body)
+	}
+}
+
+func TestViewerTempoSearchAndTags(t *testing.T) {
+	const condition = `resource.service.name =~ "` + grifPattern + `"`
+	u, requests := upstream(t, 200, `{"traces":[{"traceID":"1","rootServiceName":"grif-test"},{"traceID":"2","rootServiceName":"eros","rootTraceName":"x"}]}`)
+	h := &ViewerTempo{Tempo{Gate: viewerGate(u)}, testViewer(t)}
+	w := get(h, "/api/search", grafanaIP, url.Values{"q": {`{status=error}`}})
+	if got := (*requests)[0].URL.Query().Get("q"); got != `{`+condition+` && (status=error)}` {
+		t.Errorf("search: %s", got)
+	}
+	if body := w.Body.String(); !strings.Contains(body, "grif-test") || strings.Contains(body, "eros") {
+		t.Errorf("search: %s", body)
+	}
+	for _, path := range []string{"/api/v2/search/tags", "/api/v2/search/tag/resource.service.name/values", "/api/v2/search/tag/span.http.route/values"} {
+		*requests = nil
+		get(h, path, grafanaIP, url.Values{"q": {`{resource.service.name="eros"} || {}`}})
+		if len(*requests) != 1 || (*requests)[0].URL.Path != path || (*requests)[0].URL.Query().Get("q") != `{`+condition+`}` {
+			t.Errorf("%s: upstream got %v", path, *requests)
+		}
+	}
+	if w := get(h, "/api/echo", grafanaIP, nil); w.Code != 200 {
+		t.Errorf("echo: %d", w.Code)
+	}
+}
+
+// twoTenantsTrace: a browser request through Traefik to grif-test, which calls grif-staging and another app.
+const twoTenantsTrace = `{"status":"PARTIAL","message":"cut","trace":{"resourceSpans":[
+ {"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"grif-test"}}]},"scopeSpans":[{"spans":[{"traceId":"AAAAAAAAAAAAAAAAAAAAAQ==","spanId":"AAAAAAAAAAE=","name":"mine","kind":"SPAN_KIND_SERVER","startTimeUnixNano":"5"}]}]},
+ {"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"grif-staging"}}]},"scopeSpans":[{"spans":[{"spanId":"AAAAAAAAAAI=","parentSpanId":"AAAAAAAAAAE=","name":"mine too"}]}]},
+ {"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"halo-gateway"}}]},"scopeSpans":[{"spans":[
+   {"spanId":"AAAAAAAAAAM=","parentSpanId":"AAAAAAAAAAI=","name":"staging's call","attributes":[{"key":"grunt.api_key","value":{"stringValue":"grif-staging"}}]},
+   {"spanId":"AAAAAAAAAAQ=","parentSpanId":"AAAAAAAAAAE=","name":"someone's call","attributes":[{"key":"grunt.api_key","value":{"stringValue":"eros"}}]}]}]},
+ {"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"eros"}}]},"scopeSpans":[{"spans":[{"spanId":"AAAAAAAAAAU=","parentSpanId":"AAAAAAAAAAE=","name":"not mine"}]}]}]}}`
+
+func spanNames(data *tracepb.TracesData) string {
+	var names []string
+	for _, rs := range data.ResourceSpans {
+		for _, ss := range rs.ScopeSpans {
+			for _, s := range ss.Spans {
+				names = append(names, s.Name)
+			}
+		}
+	}
+	return strings.Join(names, ",")
+}
+
+func TestViewerTempoTraceIsWhatEachTenantWouldSeeInTheFormAsked(t *testing.T) {
+	u, requests := upstream(t, 200, twoTenantsTrace)
+	h := &ViewerTempo{Tempo{Gate: viewerGate(u), Related: Related{Downstream: map[string]bool{"halo-gateway": true}, Caller: "grunt.api_key"}}, testViewer(t)}
+
+	w := get(h, "/api/v2/traces/1", grafanaIP, url.Values{"q": {"{}"}})
+	var body struct{ Trace json.RawMessage }
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]bool{"mine": true, "mine too": true, "staging's call": true, "someone's call": false, "not mine": false} {
+		if strings.Contains(string(body.Trace), `"`+name+`"`) != want {
+			t.Errorf("%s: want kept %v", name, want)
+		}
+	}
+	if (*requests)[0].URL.Query().Has("q") {
+		t.Error("the trace's filter was passed on")
+	}
+
+	w = get(h, "/api/v2/traces/1", grafanaIP, nil, "Accept", "application/protobuf")
+	if ct := w.Header().Get("Content-Type"); w.Code != 200 || ct != "application/protobuf" {
+		t.Fatalf("%d %s %s", w.Code, ct, w.Body)
+	}
+	fields := map[protowire.Number][]byte{}
+	for b := w.Body.Bytes(); len(b) > 0; {
+		number, kind, n := protowire.ConsumeTag(b)
+		m := protowire.ConsumeFieldValue(number, kind, b[n:])
+		if n < 0 || m < 0 {
+			t.Fatal("not protobuf")
+		}
+		fields[number] = b[n : n+m]
+		b = b[n+m:]
+	}
+	trace, _ := protowire.ConsumeBytes(fields[1])
+	var data tracepb.TracesData
+	if err := proto.Unmarshal(trace, &data); err != nil {
+		t.Fatal(err)
+	}
+	if got := spanNames(&data); got != "mine,mine too,staging's call" {
+		t.Errorf("spans: %s", got)
+	}
+	first := data.ResourceSpans[0].ScopeSpans[0].Spans[0]
+	if len(first.TraceId) != 16 || len(first.SpanId) != 8 || first.Kind != tracepb.Span_SPAN_KIND_SERVER || first.StartTimeUnixNano != 5 {
+		t.Errorf("span: %v", first)
+	}
+	if len(fields[3]) != 1 || fields[3][0] != 1 || string(fields[4]) != "\x03cut" {
+		t.Errorf("status %v, message %q", fields[3], fields[4])
+	}
+}
+
+func TestViewerTempoHasNoTraceOfOthers(t *testing.T) {
+	u, _ := upstream(t, 200, strings.NewReplacer("grif-test", "a", "grif-staging", "b").Replace(twoTenantsTrace))
+	h := &ViewerTempo{Tempo{Gate: viewerGate(u)}, testViewer(t)}
+	if w := get(h, "/api/v2/traces/1", grafanaIP, nil); w.Code != 404 || strings.Contains(w.Body.String(), "mine") {
+		t.Errorf("%d %s", w.Code, w.Body)
+	}
+}
+
+func TestLokiEncodingFlagIsPassedOnAlone(t *testing.T) {
+	u, requests := upstream(t, 200, `{}`)
+	h := &ViewerLoki{viewerGate(u), testViewer(t)}
+	for value, want := range map[string]string{"categorize-labels": "categorize-labels", "other": "", "": ""} {
+		*requests = nil
+		get(h, "/app/loki/api/v1/query?query=%7B%7D", grafanaIP, nil, lokiEncoding, value, "X-Scope-OrgID", "evil")
+		got := (*requests)[0].Header
+		if got.Get(lokiEncoding) != want || got.Get("X-Scope-OrgID") != "" {
+			t.Errorf("%q: upstream got %v", value, got)
+		}
+	}
+}
+
+func TestCheckRelatedRefusesAServiceNamedLikeAViewersTenant(t *testing.T) {
+	if err := checkRelated(Related{Edge: map[string]bool{"grif-prod": true}}, testViewer(t).tenants); err == nil {
+		t.Error("want refused")
+	}
+	if err := checkRelated(Related{Edge: map[string]bool{"traefik": true}}, regexp.MustCompile("x")); err != nil {
+		t.Error(err)
+	}
+}
+
+// get GETs target with the values as its query and the headers (name, value, ...).
+func get(h http.Handler, target, remote string, values url.Values, headers ...string) *httptest.ResponseRecorder {
+	if values != nil {
+		target += "?" + values.Encode()
+	}
+	req := httptest.NewRequest("GET", target, nil)
+	for i := 0; i+1 < len(headers); i += 2 {
+		req.Header.Set(headers[i], headers[i+1])
+	}
+	req.RemoteAddr = remote + ":5555"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}

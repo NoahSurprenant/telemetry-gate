@@ -71,6 +71,8 @@ func (g *Gate) refuse(w http.ResponseWriter, r *http.Request, tenant, why string
 	http.Error(w, why, http.StatusBadRequest)
 }
 
+const lokiEncoding = "X-Loki-Response-Encoding-Flags"
+
 // fetch GETs the upstream path with the parameters.
 func (g *Gate) fetch(r *http.Request, path string, query url.Values) (*http.Response, error) {
 	u := *g.Upstream
@@ -81,6 +83,10 @@ func (g *Gate) fetch(r *http.Request, path string, query url.Values) (*http.Resp
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
+	// How Loki lays its answer out (Grafana asks for labels and structured metadata apart), not what is in it.
+	if r.Header.Get(lokiEncoding) == "categorize-labels" {
+		req.Header.Set(lokiEncoding, "categorize-labels")
+	}
 	return g.Client.Do(req)
 }
 

@@ -2,7 +2,11 @@ module github.com/NoahSurprenant/telemetry-gate
 
 go 1.27
 
-require github.com/prometheus/prometheus v0.315.1
+require (
+	github.com/prometheus/prometheus v0.315.1
+	go.opentelemetry.io/proto/otlp v1.12.0
+	google.golang.org/protobuf v1.36.12
+)
 
 require (
 	github.com/beorn7/perks v1.0.1 // indirect
@@ -15,7 +19,6 @@ require (
 	github.com/prometheus/common v0.71.0 // indirect
 	github.com/prometheus/procfs v0.21.1 // indirect
 	go.uber.org/atomic v1.11.0 // indirect
-	golang.org/x/sys v0.48.0 // indirect
-	golang.org/x/text v0.42.0 // indirect
-	google.golang.org/protobuf v1.36.12 // indirect
+	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
 )
