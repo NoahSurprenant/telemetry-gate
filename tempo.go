@@ -175,7 +175,8 @@ func (t *Tempo) filterAs(w http.ResponseWriter, r *http.Request, tenant, path st
 var (
 	errTraceQL = errors.New("only a single spanset filter {...}, optionally | select(attributes)")
 	// Trace-level intrinsics and the parent scope reach outside the tenant's own spans.
-	outsideSpan = regexp.MustCompile(`(?i)\b(trace|parent)\s*[:.]`)
+	// So do the names of the trace's root (not an attribute's: span.rootName).
+	outsideSpan = regexp.MustCompile(`(?i)\b(trace|parent)\s*[:.]|(^|[^.\w])root(Service)?Name\b`)
 	selectStage = regexp.MustCompile(`^\s*(?:\|\s*select\s*\(([^()]*)\))?\s*$`)
 	attribute   = regexp.MustCompile(`^\s*[A-Za-z0-9_.:\-]+\s*$`)
 )

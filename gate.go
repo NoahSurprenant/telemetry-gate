@@ -109,25 +109,18 @@ func (g *Gate) pass(w http.ResponseWriter, r *http.Request, tenant, path string,
 
 // scanBraces finds, in s (which starts with '{'), the index of the '}' closing it. Inside it and up to it, braces
 // appear only in string literals ("..." with backslash escapes, `...` raw); ok is false otherwise, or when a string or
-// the brace is left open. A '#' outside strings (a LogQL comment) is refused too.
+// the brace is left open. A '#' outside strings (a LogQL comment) is refused too, and what skipText refuses.
 func scanBraces(s string) (end int, ok bool) {
 	if !strings.HasPrefix(s, "{") {
 		return 0, false
 	}
 	for i := 1; i < len(s); i++ {
+		end, ok := skipText(s, i)
+		if !ok {
+			return 0, false
+		}
+		i = end
 		switch s[i] {
-		case '"':
-			j, ok := skipString(s, i)
-			if !ok {
-				return 0, false
-			}
-			i = j
-		case '`':
-			j := strings.IndexByte(s[i+1:], '`')
-			if j < 0 {
-				return 0, false
-			}
-			i += j + 1
 		case '{', '#':
 			return 0, false
 		case '}':
@@ -137,37 +130,53 @@ func scanBraces(s string) (end int, ok bool) {
 	return 0, false
 }
 
-// outsideStrings is s without its string literals' contents, or ok false when one is left open.
+// outsideStrings is s without its string literals' contents, or ok false when one is left open (or skipText refuses).
 func outsideStrings(s string) (string, bool) {
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '"':
-			j, ok := skipString(s, i)
-			if !ok {
-				return "", false
-			}
-			b.WriteString(`""`)
-			i = j
-		case '`':
-			j := strings.IndexByte(s[i+1:], '`')
-			if j < 0 {
-				return "", false
-			}
-			b.WriteString("``")
-			i += j + 1
-		default:
-			b.WriteByte(s[i])
+		end, ok := skipText(s, i)
+		if !ok {
+			return "", false
 		}
+		b.WriteByte(s[i])
+		if end > i {
+			b.WriteByte(s[end])
+		}
+		i = end
 	}
 	return b.String(), true
 }
 
-// skipString: s[i] is '"'; the index of its closing quote.
-func skipString(s string, i int) (int, bool) {
+// skipText: where a string literal starts at s[i], the index of its closing quote; else i. Not ok for whatever the
+// backends could read otherwise than as this gate does, which could hide a brace from it:
+//   - a string left open, or a line break in a double-quoted one (their scanners end it there);
+//   - a // or /* outside strings: Loki and Tempo skip comments, quotes in them included;
+//   - a quote in the middle of a name: a TraceQL attribute's may hold a backtick, which starts no string there. A
+//     double quote after a '.' quotes the attribute's name (span."a b"), without escapes here.
+func skipText(s string, i int) (end int, ok bool) {
+	switch s[i] {
+	case '/':
+		return i, i+1 >= len(s) || s[i+1] != '/' && s[i+1] != '*'
+	case '"', '`':
+	default:
+		return i, true
+	}
+	name := i > 0 && s[i-1] == '.'
+	if i > 0 && !strings.ContainsRune(" \t\r\n{}()[]=~!<>&|^,", rune(s[i-1])) && !(name && s[i] == '"') {
+		return 0, false
+	}
+	if s[i] == '`' {
+		n := strings.IndexByte(s[i+1:], '`')
+		return i + 1 + n, n >= 0
+	}
 	for j := i + 1; j < len(s); j++ {
 		switch s[j] {
+		case '\r', '\n':
+			return 0, false
 		case '\\':
+			if name || j+1 < len(s) && (s[j+1] == '\r' || s[j+1] == '\n') {
+				return 0, false
+			}
 			j++
 		case '"':
 			return j, true

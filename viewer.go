@@ -43,6 +43,11 @@ type viewScope struct {
 // newViewer reads the tenants' pattern. One that matches the empty string is refused: a missing label reads as empty,
 // so it would match everything that has no tenant.
 func newViewer(pattern string) (*Viewer, error) {
+	// Its own anchors are dropped: every use below anchors it, and one puts it inside a longer regexp.
+	pattern = strings.TrimPrefix(pattern, "^")
+	if !strings.HasSuffix(pattern, `\$`) {
+		pattern = strings.TrimSuffix(pattern, "$")
+	}
 	tenants, err := regexp.Compile("^(?:" + pattern + ")$")
 	if err != nil {
 		return nil, err
@@ -61,7 +66,8 @@ func newViewer(pattern string) (*Viewer, error) {
 		v.scopes[scope] = viewScope{matchers: []*labels.Matcher{matcher}, selector: label + "=~" + quote(pattern)}
 	}
 	// edge: Traefik's requests to the tenants' IngressRoutes. Its access log names the route's namespace; its metrics
-	// name the service <namespace>-<route>-<hash>@kubernetescrd.
+	// name the service <namespace>-<route>-<hash>@kubernetescrd, which doesn't say where the namespace ends: one named
+	// like a tenant and more (<tenant>-x) would be taken for the tenant's (README).
 	service, err := labels.NewMatcher(labels.MatchRegexp, "service", "(?:"+pattern+")-.+@kubernetescrd")
 	if err != nil {
 		return nil, err
@@ -69,7 +75,8 @@ func newViewer(pattern string) (*Viewer, error) {
 	v.scopes["edge"] = viewScope{
 		matchers: []*labels.Matcher{service},
 		selector: `service_name="traefik"`,
-		stage:    " | KubernetesIngressRouteNamespace=~" + quote(pattern),
+		// Anchored: Loki may turn a label filter's alternation into plain "contains" checks
+		stage: " | KubernetesIngressRouteNamespace=~" + quote("^(?:"+pattern+")$"),
 	}
 	return v, nil
 }
@@ -257,38 +264,20 @@ var (
 // enforceSelectors puts matcher first in every stream selector of a LogQL query, log or metric, and stage right after
 // each, and counts them. All that a query reads comes from its stream selectors, and in LogQL a brace outside a string
 // is always one's: so each such brace is a selector's, and a query without any reads no logs (vector(1), Grafana's
-// health check). Comments are refused, and line breaks in double-quoted strings, which Loki doesn't read as one.
+// health check). Comments are refused, and what else skipText does.
 func enforceSelectors(query, matcher, stage string) (string, int, error) {
 	query = strings.TrimSpace(query)
 	var out strings.Builder
 	selectors := 0
 	for i := 0; i < len(query); i++ {
 		switch query[i] {
-		case '"':
-			end, ok := skipString(query, i)
-			if !ok || strings.ContainsAny(query[i:end], "\r\n") {
-				return "", 0, errLogQL
-			}
-			out.WriteString(query[i : end+1])
-			i = end
-		case '`':
-			n := strings.IndexByte(query[i+1:], '`')
-			if n < 0 {
-				return "", 0, errLogQL
-			}
-			out.WriteString(query[i : i+n+2])
-			i += n + 1
 		case '{':
 			n, ok := scanBraces(query[i:])
 			if !ok {
 				return "", 0, errLogQL
 			}
-			own := strings.TrimSpace(query[i+1 : i+n])
-			if strings.ContainsAny(own, "\r\n") {
-				return "", 0, errLogQL
-			}
 			out.WriteString("{" + matcher)
-			if own != "" {
+			if own := strings.TrimSpace(query[i+1 : i+n]); own != "" {
 				out.WriteString(", " + own)
 			}
 			out.WriteString("}" + stage)
@@ -297,7 +286,12 @@ func enforceSelectors(query, matcher, stage string) (string, int, error) {
 		case '}', '#':
 			return "", 0, errLogQL
 		default:
-			out.WriteByte(query[i])
+			end, ok := skipText(query, i)
+			if !ok {
+				return "", 0, errLogQL
+			}
+			out.WriteString(query[i : end+1])
+			i = end
 		}
 	}
 	return out.String(), selectors, nil
@@ -310,6 +304,9 @@ type ViewerTempo struct {
 }
 
 const tagValuesPath = "/api/v2/search/tag/"
+
+// outsideTag: a tag that is not of the tenants' own spans (a trace's root may be another service's).
+var outsideTag = regexp.MustCompile(`(?i)^(trace[:.]|parent[:.]|root)`)
 
 // tagName: a scoped attribute or an intrinsic. A name goes into the upstream's path, so no '/', '?' or '%'.
 var tagName = regexp.MustCompile(`^[A-Za-z0-9_.:\-]+$`)
@@ -342,8 +339,7 @@ func (t *ViewerTempo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	condition := "resource.service.name =~ " + quote(t.pattern)
 	switch {
 	case isTags:
-		if outsideSpan.MatchString(tag) || strings.HasPrefix(tag, "root") {
-			// A trace's root may be another service's
+		if outsideTag.MatchString(tag) {
 			t.refuse(w, r, caller, "only the tenants' own spans' attributes")
 			return
 		}

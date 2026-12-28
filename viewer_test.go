@@ -80,7 +80,7 @@ func TestEnforceSelectorsRefusesWhatCouldHideASelector(t *testing.T) {
 func TestViewerLoki(t *testing.T) {
 	const in = `k8s_namespace_name=~"` + grifPattern + `"`
 	const cluster = `namespace=~"` + grifPattern + `"`
-	const edge = `{service_name="traefik"} | KubernetesIngressRouteNamespace=~"` + grifPattern + `"`
+	const edge = `{service_name="traefik"} | KubernetesIngressRouteNamespace=~"^(?:` + grifPattern + `)$"`
 	for _, c := range []struct {
 		path, param, value, wantPath, want string
 	}{
@@ -358,4 +358,89 @@ func get(h http.Handler, target, remote string, values url.Values, headers ...st
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	return rec
+}
+
+// What the backends read as a comment, or as part of a name, but a scan for quotes reads as a string: it could hide a
+// brace from the gate. Each of these read other services' data before it was refused.
+func TestNothingHidesABrace(t *testing.T) {
+	for _, q := range []string{
+		"/* ` */ {namespace=\"other\"} /* ` */",
+		`{a="b" /* " */ } /* " */`,
+		`{a="b"} // " {c="d"}`,
+		"{a=\"b\"} |= \"x\" /* ` */ or {c=\"d\"} /* ` */",
+	} {
+		if got, _, err := enforceSelectors(q, "M", ""); err == nil {
+			t.Errorf("viewer LogQL %q: want refused, got %s", q, got)
+		}
+		if got, err := EnforceLogQL(q, "service_name", "grif-test"); err == nil {
+			t.Errorf("LogQL %q: want refused, got %s", q, got)
+		}
+	}
+	for _, q := range []string{
+		`{ true /* " */ ) } || { ( true /* " */ }`,
+		"{ true // \"\n) } || { (true // \"\n}",
+		"{ true /* ` */ ) } || { ( true /* ` */ }",
+		"{ span.a`b != nil ) } || { (true || span.a`b != nil }",
+		"{ name = \"a\n) } || { (name = \"b }",
+	} {
+		if got, err := EnforceTraceQL(q, "grif-test"); err == nil {
+			t.Errorf("TraceQL %q: want refused, got %s", q, got)
+		}
+	}
+}
+
+func TestCommentMarksInStringsAreText(t *testing.T) {
+	if _, _, err := enforceSelectors("{a=\"b\"} |= \"http://x/*\" |= `//`", "M", ""); err != nil {
+		t.Error(err)
+	}
+	if _, err := EnforceLogQL("{a=\"b\"} |= \"http://x/*\" |= `//`", "service_name", "x"); err != nil {
+		t.Error(err)
+	}
+	if _, err := EnforceTraceQL("{span.url = \"http://x/*\" && name = `//` && span.\"a b\" = 1}", "x"); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestEnforceTraceQLRefusesTheRootsNames(t *testing.T) {
+	for _, q := range []string{`{rootServiceName != ""}`, `{rootName="x"}`, `{} | select(rootServiceName)`, `{true && rootName = "x"}`} {
+		if got, err := EnforceTraceQL(q, "grif-test"); err == nil {
+			t.Errorf("%s: want refused, got %s", q, got)
+		}
+	}
+	for _, q := range []string{`{span.rootName = "x"}`, `{name = "rootName"}`} {
+		if _, err := EnforceTraceQL(q, "grif-test"); err != nil {
+			t.Errorf("%s: %v", q, err)
+		}
+	}
+}
+
+func TestViewersPatternMayHaveItsOwnAnchors(t *testing.T) {
+	v, err := newViewer("^grif-(prod|test)$")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge := v.scopes["edge"]
+	if !edge.matchers[0].Matches("grif-prod-web-0a1b@kubernetescrd") || edge.matchers[0].Matches("eros-web-0a1b@kubernetescrd") {
+		t.Errorf("edge metrics: %s", edge.matchers[0])
+	}
+	// Loki matches a label filter's alternation anywhere in the value unless it is anchored
+	if !strings.HasSuffix(edge.stage, `=~"^(?:grif-(prod|test))$"`) {
+		t.Errorf("edge stage: %s", edge.stage)
+	}
+}
+
+func TestViewerTempoLooksUpAttributesNamedLikeAScope(t *testing.T) {
+	u, requests := upstream(t, 200, `{}`)
+	h := &ViewerTempo{Tempo{Gate: viewerGate(u)}, testViewer(t)}
+	for _, tag := range []string{"span.trace.id", "resource.parent.name"} {
+		if w := get(h, "/api/v2/search/tag/"+tag+"/values", grafanaIP, nil); w.Code != 200 {
+			t.Errorf("%s: %d", tag, w.Code)
+		}
+	}
+	for _, tag := range []string{"trace:rootService", "parent.service.name"} {
+		*requests = nil
+		if w := get(h, "/api/v2/search/tag/"+tag+"/values", grafanaIP, nil); w.Code != 400 || len(*requests) != 0 {
+			t.Errorf("%s: %d", tag, w.Code)
+		}
+	}
 }
