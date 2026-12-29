@@ -9,6 +9,8 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"regexp"
 	"regexp/syntax"
 	"slices"
@@ -149,9 +151,7 @@ func (p *ViewerPrometheus) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case isMetadata:
-		// Every metric's name and help, which can't be narrowed: none.
-		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"status":"success","data":{}}`)
+		p.metadata(w, r, caller, scope, only(values, "metric"))
 	case isBuildInfo:
 		p.pass(w, r, caller, path, nil)
 	case isQuery:
@@ -180,6 +180,55 @@ func (p *ViewerPrometheus) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		p.pass(w, r, caller, path, kept)
 	}
+}
+
+// metadata answers the types and help of the metrics the scope has. Prometheus tells every metric's, whoever has it, so
+// they are kept by the scope's metric names.
+func (p *ViewerPrometheus) metadata(w http.ResponseWriter, r *http.Request, caller string, scope viewScope, query url.Values) {
+	const path = "/api/v1/metadata"
+	read := func(path string, query url.Values, into any) bool {
+		resp, err := p.fetch(r, path, query)
+		if err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				err = errors.New(resp.Status)
+			} else {
+				err = json.NewDecoder(io.LimitReader(resp.Body, maxBody)).Decode(into)
+			}
+		}
+		if err != nil {
+			p.Log.Error("upstream", "tenant", caller, "path", path, "error", err)
+			http.Error(w, "unreadable upstream answer", http.StatusBadGateway)
+		}
+		return err == nil
+	}
+	selector, err := enforceSelector("", scope.matchers)
+	if err != nil {
+		p.refuse(w, r, caller, err.Error())
+		return
+	}
+	var names struct{ Data []string }
+	var all struct{ Data map[string]any }
+	if !read("/api/v1/label/__name__/values", url.Values{"match[]": {selector}}, &names) || !read(path, query, &all) {
+		return
+	}
+	mine := map[string]bool{}
+	for _, name := range names.Data {
+		mine[name] = true
+		// A family's series have a suffix its metadata doesn't
+		for _, suffix := range []string{"_bucket", "_count", "_sum", "_total", "_created", "_info"} {
+			if family, ok := strings.CutSuffix(name, suffix); ok {
+				mine[family] = true
+			}
+		}
+	}
+	maps.DeleteFunc(all.Data, func(name string, _ any) bool { return !mine[name] })
+	if all.Data == nil {
+		all.Data = map[string]any{}
+	}
+	p.Log.Info("passed", "tenant", caller, "path", path, "status", http.StatusOK)
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": all.Data})
 }
 
 // enforceSelector adds the matchers to one series selector; "" and {} select all of the scope.
@@ -216,7 +265,9 @@ func (l *ViewerLoki) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	endpoint, isLoki := strings.CutPrefix(path, lokiAPI)
 	isQuery, isLabels, isStreams, isFields := false, false, false, false
+	isTail := endpoint == "tail"
 	switch endpoint {
+	case "tail":
 	case "query", "query_range":
 		isQuery = true
 	case "labels", "series":
@@ -231,7 +282,7 @@ func (l *ViewerLoki) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		isLabels = labelPath(path, lokiAPI+"label/") != ""
 		isFields = labelPath(path, lokiAPI+"detected_field/") != ""
 	}
-	if !isLoki || !isQuery && !isLabels && !isStreams && !isFields {
+	if !isLoki || !isQuery && !isLabels && !isStreams && !isFields && !isTail {
 		http.NotFound(w, r)
 		return
 	}
@@ -264,7 +315,7 @@ func (l *ViewerLoki) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Which of several Loki would read is its business: only the first is sent.
 		queries = queries[:1]
 	}
-	kept := only(values, "start", "end", "since", "time", "limit", "line_limit", "direction", "step", "interval", "targetLabels", "aggregateBy")
+	kept := only(values, "start", "end", "since", "time", "limit", "line_limit", "direction", "step", "interval", "targetLabels", "aggregateBy", "delay_for")
 	for _, q := range queries {
 		narrowed, selectors, err := enforceSelectors(q, scope.selector, stage)
 		if err == nil && selectors == 0 && !isQuery {
@@ -276,7 +327,38 @@ func (l *ViewerLoki) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		kept.Add(name, narrowed)
 	}
+	if isTail {
+		l.tail(w, r, caller, path, kept)
+		return
+	}
 	l.pass(w, r, caller, path, kept)
+}
+
+// tail passes a WebSocket on: Loki sends the lines of the query as they come, for as long as the caller listens. The
+// query is the URL's and Loki reads nothing the caller sends after it.
+func (l *ViewerLoki) tail(w http.ResponseWriter, r *http.Request, caller, path string, query url.Values) {
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		l.refuse(w, r, caller, "tail is a WebSocket")
+		return
+	}
+	l.Log.Info("tailing", "tenant", caller, "path", path)
+	proxy := httputil.ReverseProxy{
+		Rewrite: func(p *httputil.ProxyRequest) {
+			u := *l.Upstream
+			u.Path = strings.TrimSuffix(u.Path, "/") + path
+			u.RawQuery = query.Encode()
+			p.Out.URL, p.Out.Host = &u, u.Host
+			// The handshake's headers alone: no cookie, credentials or Loki tenant of the caller's
+			maps.DeleteFunc(p.Out.Header, func(name string, _ []string) bool {
+				return name != "Connection" && name != "Upgrade" && !strings.HasPrefix(name, "Sec-Websocket-")
+			})
+		},
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			l.Log.Error("upstream", "tenant", caller, "path", path, "error", err)
+			http.Error(w, "upstream unreachable", http.StatusBadGateway)
+		},
+	}
+	proxy.ServeHTTP(w, r)
 }
 
 // traceLogs answers queries for one trace's logs, other services' included: the query names it (| trace_id="..."), and
@@ -480,7 +562,8 @@ func (t *ViewerTempo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	tag, isValues := strings.CutPrefix(r.URL.Path, tagValuesPath)
 	tag, isValuesEnd := strings.CutSuffix(tag, "/values")
 	isTags := r.URL.Path == "/api/v2/search/tags" || isValues && isValuesEnd && tagName.MatchString(tag) && strings.Trim(tag, ".") != ""
-	if r.URL.Path != "/api/search" && !isTrace && !isTags {
+	isMetrics := r.URL.Path == "/api/metrics/query_range" || r.URL.Path == "/api/metrics/query"
+	if r.URL.Path != "/api/search" && !isTrace && !isTags && !isMetrics {
 		http.NotFound(w, r)
 		return
 	}
@@ -504,6 +587,15 @@ func (t *ViewerTempo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		kept := only(values, "start", "end", "limit", "scope", "maxStaleValues")
 		kept.Set("q", "{"+condition+"}")
 		t.pass(w, r, caller, r.URL.Path, kept)
+	case isMetrics:
+		q, err := enforceTraceQLMetrics(values.Get("q"), condition)
+		if err != nil {
+			t.refuse(w, r, caller, err.Error())
+			return
+		}
+		kept := only(values, "start", "end", "since", "step", "exemplars")
+		kept.Set("q", q)
+		t.pass(w, r, caller, r.URL.Path, kept)
 	case isTrace:
 		write := func(w http.ResponseWriter, body map[string]any) error {
 			w.Header().Set("Content-Type", "application/json")
@@ -525,6 +617,38 @@ func (t *ViewerTempo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return filterSearch(body, t.tenants.MatchString)
 		})
 	}
+}
+
+// metricsStage is what may follow the spanset filter of a TraceQL metrics query: one function of its spans, grouped,
+// cut to the largest or smallest, compared to a number, with hints. Not compare(), which takes a filter of its own, nor
+// arithmetic between queries.
+var metricsStage = func() *regexp.Regexp {
+	const attr, number = `[A-Za-z0-9_.:\-]+`, `-?[0-9.]+[a-z]*`
+	const hint = `(?:exemplars|sample|most_recent)\s*=\s*(?:true|false|[0-9.]+)`
+	const function = `(?:(?:rate|count_over_time)\s*\(\s*\)` +
+		`|(?:min|max|avg|sum|histogram)_over_time\s*\(\s*` + attr + `\s*\)` +
+		`|quantile_over_time\s*\(\s*` + attr + `(?:\s*,\s*` + number + `)+\s*\))`
+	return regexp.MustCompile(`^\s*\|\s*` + function +
+		`(?:\s*by\s*\(\s*` + attr + `(?:\s*,\s*` + attr + `)*\s*\))?` +
+		`(?:\s*\|\s*(?:topk|bottomk)\s*\(\s*[0-9]+\s*\))?` +
+		`(?:\s*(?:>=|<=|!=|=|>|<)\s*` + number + `)?` +
+		`(?:\s*with\s*\(\s*` + hint + `(?:\s*,\s*` + hint + `)*\s*\))?\s*$`)
+}()
+
+var errMetrics = errors.New("only {...} | rate(), count_over_time() or <function>_over_time(attribute), then by (...), topk or bottomk")
+
+// enforceTraceQLMetrics is enforceTraceQL for a metrics query. Its answer doesn't say whose spans it counted, so
+// nothing but the query's own narrowing holds it.
+func enforceTraceQLMetrics(query, condition string) (string, error) {
+	spanset, rest, err := enforceSpanset(query, condition)
+	if err != nil {
+		return "", err
+	}
+	rest = strings.TrimSpace(rest)
+	if !metricsStage.MatchString(rest) || outsideSpan.MatchString(rest) {
+		return "", errMetrics
+	}
+	return spanset + " " + rest, nil
 }
 
 // filterTrace keeps every tenant's spans, and of the related services' spans those each of them would see by itself.
