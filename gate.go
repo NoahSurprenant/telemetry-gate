@@ -73,14 +73,26 @@ func (g *Gate) refuse(w http.ResponseWriter, r *http.Request, tenant, why string
 
 const lokiEncoding = "X-Loki-Response-Encoding-Flags"
 
+// maxURLQuery: longer parameters go in a POST's form, which the backends' query endpoints read the same (a proxy in
+// front of one limits a URL to a few KB).
+const maxURLQuery = 4 << 10
+
 // fetch GETs the upstream path with the parameters.
 func (g *Gate) fetch(r *http.Request, path string, query url.Values) (*http.Response, error) {
 	u := *g.Upstream
 	u.Path = strings.TrimSuffix(u.Path, "/") + path
-	u.RawQuery = query.Encode()
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, u.String(), nil)
+	method, body := http.MethodGet, io.Reader(nil)
+	if encoded := query.Encode(); len(encoded) > maxURLQuery {
+		method, body = http.MethodPost, strings.NewReader(encoded)
+	} else {
+		u.RawQuery = encoded
+	}
+	req, err := http.NewRequestWithContext(r.Context(), method, u.String(), body)
 	if err != nil {
 		return nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
 	req.Header.Set("Accept", "application/json")
 	// How Loki lays its answer out (Grafana asks for labels and structured metadata apart), not what is in it.

@@ -80,6 +80,7 @@ One selector can't ask for "either label", so each way telemetry names its tenan
 |---|---|
 | `app` | `k8s_namespace_name`: what the tenants' pods send over OTLP |
 | `cluster` | `namespace`: pod output and scraped metrics |
+| `trace` (Loki) | one trace, named in the query (`{...} \| trace_id="..."`): the tenants' lines, and an edge or downstream service's that carry the id of a span the trace shows (OTLP logs' `span_id`). Queries only; a trace without the tenants' spans is a 404 |
 | `edge` | Traefik's requests to the tenants' IngressRoutes: `service` (`<namespace>-...@kubernetescrd`) on metrics, `KubernetesIngressRouteNamespace` on its access log (OTLP), as a stage right after the selector, so a range must come last. A metric's service name doesn't say where the namespace ends: have no namespace named `<tenant>-...` that viewers shouldn't see. No index stats or volume (they count before any stage); label lookups tell Traefik's own streams' labels |
 
 Every stream selector of a LogQL query is narrowed: outside strings a brace is always a selector's. Comments are refused

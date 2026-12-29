@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -101,7 +102,7 @@ func TestViewerLoki(t *testing.T) {
 		if c.param != "" {
 			values.Set(c.param, c.value)
 		}
-		w := get(&ViewerLoki{viewerGate(u), testViewer(t)}, c.path, grafanaIP, values)
+		w := get(&ViewerLoki{Gate: viewerGate(u), Viewer: testViewer(t)}, c.path, grafanaIP, values)
 		if w.Code != 200 || len(*requests) != 1 {
 			t.Errorf("%s: %d %s", c.path, w.Code, w.Body)
 			continue
@@ -115,7 +116,7 @@ func TestViewerLoki(t *testing.T) {
 
 func TestViewerLokiNarrowsEveryMatch(t *testing.T) {
 	u, requests := upstream(t, 200, `{}`)
-	get(&ViewerLoki{viewerGate(u), testViewer(t)}, "/app/loki/api/v1/series", grafanaIP,
+	get(&ViewerLoki{Gate: viewerGate(u), Viewer: testViewer(t)}, "/app/loki/api/v1/series", grafanaIP,
 		url.Values{"match[]": {`{a="b"}`, `{c="d"}`}, "match": {`{x="y"}`}})
 	got := (*requests)[0].URL.Query()
 	if len(got["match[]"]) != 2 || got.Has("match") {
@@ -131,7 +132,7 @@ func TestViewerLokiNarrowsEveryMatch(t *testing.T) {
 func TestViewerRefuses(t *testing.T) {
 	u, requests := upstream(t, 200, `{}`)
 	g, v := viewerGate(u), testViewer(t)
-	loki, prom, tempo := &ViewerLoki{g, v}, &ViewerPrometheus{g, v}, &ViewerTempo{Tempo{Gate: g}, v}
+	loki, prom, tempo := &ViewerLoki{Gate: g, Viewer: v}, &ViewerPrometheus{g, v}, &ViewerTempo{Tempo{Gate: g}, v}
 	for _, c := range []struct {
 		h      http.Handler
 		path   string
@@ -325,7 +326,7 @@ func TestViewerTempoHasNoTraceOfOthers(t *testing.T) {
 
 func TestLokiEncodingFlagIsPassedOnAlone(t *testing.T) {
 	u, requests := upstream(t, 200, `{}`)
-	h := &ViewerLoki{viewerGate(u), testViewer(t)}
+	h := &ViewerLoki{Gate: viewerGate(u), Viewer: testViewer(t)}
 	for value, want := range map[string]string{"categorize-labels": "categorize-labels", "other": "", "": ""} {
 		*requests = nil
 		get(h, "/app/loki/api/v1/query?query=%7B%7D", grafanaIP, nil, lokiEncoding, value, "X-Scope-OrgID", "evil")
@@ -503,5 +504,100 @@ func TestNewViewerRefusesAnchorsInside(t *testing.T) {
 		if _, err := newViewer(pattern); err != nil {
 			t.Errorf("%s: %v", pattern, err)
 		}
+	}
+}
+
+// A trace id's logs: the tenants', and the related services' of the spans the trace shows.
+func traceLogs(t *testing.T, trace string, status int) (*ViewerLoki, *[]*http.Request) {
+	t.Helper()
+	tempo, _ := upstream(t, status, trace)
+	loki, requests := upstream(t, 200, `{}`)
+	v := testViewer(t)
+	related := Related{Edge: map[string]bool{"traefik": true}, Downstream: map[string]bool{"halo-gateway": true}, Caller: "grunt.api_key"}
+	return &ViewerLoki{Gate: viewerGate(loki), Viewer: v, Traces: &ViewerTempo{Tempo{Gate: viewerGate(tempo), Related: related}, v}}, requests
+}
+
+func TestViewerLokiReadsATracesLogs(t *testing.T) {
+	const id = "0000000000000000000000000000000a"
+	const selector = `{service_name=~"` + grifPattern + `|halo-gateway|traefik"`
+	// Span 3 is grif-staging's call; 4 is another app's, and 5 another app's own
+	const stage = ` | trace_id="` + id + `" | (service_name=~"^(?:` + grifPattern + `)$" or (service_name="halo-gateway" and span_id=~"^(?:0000000000000003)$")) |= ""`
+	for in, want := range map[string]string{
+		`{} | trace_id="` + id + `"`: selector + `}` + stage + ` | trace_id="` + id + `"`,
+		// Tempo and Grafana write an id without its leading zeros
+		`{a="b"} | trace_id = "A" |= "x"`:                   selector + `, a="b"}` + stage + ` | trace_id="` + id + `" |= "x"`,
+		`sum(count_over_time({a="b"} | trace_id="a" [1m]))`: `sum(count_over_time(` + selector + `, a="b"}` + stage + ` | trace_id="` + id + `" [1m]))`,
+	} {
+		h, requests := traceLogs(t, twoTenantsTrace, 200)
+		w := get(h, "/trace/loki/api/v1/query_range", grafanaIP, url.Values{"query": {in}})
+		if w.Code != 200 || len(*requests) != 1 {
+			t.Errorf("%s: %d %s", in, w.Code, w.Body)
+			continue
+		}
+		if got := (*requests)[0].FormValue("query"); got != want {
+			t.Errorf("%s:\n got %s\nwant %s", in, got, want)
+		}
+	}
+}
+
+func TestViewerLokiRefusesATracesLogsItCantCheck(t *testing.T) {
+	others := strings.NewReplacer("grif-test", "a", "grif-staging", "b").Replace(twoTenantsTrace)
+	for _, c := range []struct {
+		trace  string
+		status int
+		query  string
+		want   int
+	}{
+		{twoTenantsTrace, 200, `{a="b"}`, 400},
+		{twoTenantsTrace, 200, `{a="b"} | trace_id="a" or {a="b"} | trace_id="b"`, 400},
+		{twoTenantsTrace, 200, `{a="b"} | trace_id=~"a.*"`, 400},
+		{twoTenantsTrace, 200, `{a="b"} | trace_id!="a"`, 400},
+		{others, 200, `{a="b"} | trace_id="a"`, 404},
+		{`not found`, 404, `{a="b"} | trace_id="a"`, 404},
+		{`broken`, 500, `{a="b"} | trace_id="a"`, 502},
+		{`broken`, 200, `{a="b"} | trace_id="a"`, 502},
+	} {
+		h, requests := traceLogs(t, c.trace, c.status)
+		if w := get(h, "/trace/loki/api/v1/query", grafanaIP, url.Values{"query": {c.query}}); w.Code != c.want || len(*requests) != 0 {
+			t.Errorf("%s: %d (want %d), %d requests", c.query, w.Code, c.want, len(*requests))
+		}
+	}
+}
+
+func TestViewerLokiTraceScopesOtherEndpoints(t *testing.T) {
+	h, requests := traceLogs(t, twoTenantsTrace, 200)
+	if w := get(h, "/trace/loki/api/v1/query", grafanaIP, url.Values{"query": {"vector(1)+vector(1)"}}); w.Code != 200 || len(*requests) != 1 {
+		t.Errorf("health check: %d", w.Code)
+	}
+	*requests = nil
+	for path, want := range map[string]int{"labels": 200, "label/pod/values": 200, "series": 200, "index/stats": 404, "index/volume": 404, "detected_fields": 404} {
+		w := get(h, "/trace/loki/api/v1/"+path, grafanaIP, nil)
+		if w.Code != want || want == 200 && w.Body.String() != `{"status":"success","data":[]}` {
+			t.Errorf("%s: %d %s", path, w.Code, w.Body)
+		}
+	}
+	if len(*requests) != 0 {
+		t.Error("a lookup reached Loki")
+	}
+	if w := get(h, "/trace/loki/api/v1/labels", "10.0.0.1", nil); w.Code != 403 {
+		t.Errorf("unknown caller: %d", w.Code)
+	}
+	if w := get(&ViewerLoki{h.Gate, h.Viewer, nil}, "/trace/loki/api/v1/query", grafanaIP, url.Values{"query": {`{} | trace_id="a"`}}); w.Code != 404 {
+		t.Errorf("without Tempo: %d", w.Code)
+	}
+}
+
+func TestViewerLokiAsksForNoLogsOfATooLargeTrace(t *testing.T) {
+	var spans []string
+	for i := 0; i <= maxTraceLogSpans; i++ {
+		id := base64.StdEncoding.EncodeToString([]byte{1, 0, 0, 0, 0, 0, byte(i >> 8), byte(i)})
+		spans = append(spans, `{"spanId":"`+id+`","parentSpanId":"AAAAAAAAAAE=","attributes":[{"key":"grunt.api_key","value":{"stringValue":"grif-test"}}]}`)
+	}
+	body := `{"trace":{"resourceSpans":[
+ {"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"grif-test"}}]},"scopeSpans":[{"spans":[{"spanId":"AAAAAAAAAAE="}]}]},
+ {"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"halo-gateway"}}]},"scopeSpans":[{"spans":[` + strings.Join(spans, ",") + `]}]}]}}`
+	h, requests := traceLogs(t, body, 200)
+	if w := get(h, "/trace/loki/api/v1/query", grafanaIP, url.Values{"query": {`{} | trace_id="a"`}}); w.Code != 400 || len(*requests) != 0 {
+		t.Errorf("%d", w.Code)
 	}
 }

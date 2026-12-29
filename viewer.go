@@ -1,10 +1,13 @@
 package main
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"regexp"
 	"regexp/syntax"
@@ -196,11 +199,17 @@ func enforceSelector(selector string, matchers []*labels.Matcher) (string, error
 type ViewerLoki struct {
 	Gate
 	*Viewer
+	// Traces tells whose a trace's spans are, for the trace scope; without it there is none.
+	Traces *ViewerTempo
 }
 
 const lokiAPI = "/loki/api/v1/"
 
 func (l *ViewerLoki) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if path, ok := strings.CutPrefix(r.URL.Path, "/trace"+lokiAPI); ok && l.Traces != nil {
+		l.traceLogs(w, r, path)
+		return
+	}
 	scope, path, ok := l.scope(w, r)
 	if !ok {
 		return
@@ -270,9 +279,141 @@ func (l *ViewerLoki) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	l.pass(w, r, caller, path, kept)
 }
 
+// traceLogs answers queries for one trace's logs, other services' included: the query names it (| trace_id="..."), and
+// what the trace shows a viewer (filterTrace) says which. The tenants' lines are theirs; a related service's line must
+// carry the id of one of its spans that are shown, so another caller's in the same trace isn't.
+func (l *ViewerLoki) traceLogs(w http.ResponseWriter, r *http.Request, endpoint string) {
+	isLookup := endpoint == "labels" || endpoint == "series" || labelPath(lokiAPI+endpoint, lokiAPI+"label/") != ""
+	if !isLookup && endpoint != "query" && endpoint != "query_range" {
+		http.NotFound(w, r)
+		return
+	}
+	caller := l.tenant(w, r)
+	if caller == "" {
+		return
+	}
+	values, ok := form(w, r)
+	if !ok {
+		return
+	}
+	if isLookup {
+		// They name no trace: nothing to tell
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"status":"success","data":[]}`)
+		return
+	}
+	query, id := values.Get("query"), ""
+	_, selectors, err := enforceSelectors(query, "", "")
+	for _, m := range traceFilter.FindAllStringSubmatch(query, -1) {
+		if found := fullTraceID(m[1]); id != "" && found != id {
+			err = errTraceFilter
+		} else {
+			id = found
+		}
+	}
+	if err == nil && selectors > 0 && id == "" {
+		err = errTraceFilter
+	}
+	if err != nil {
+		l.refuse(w, r, caller, err.Error())
+		return
+	}
+	selector, stage := "", ""
+	if selectors > 0 {
+		if stage, ok = l.traceStage(w, r, caller, id); !ok {
+			return
+		}
+		services := []string{l.pattern}
+		for _, set := range []map[string]bool{l.Traces.Edge, l.Traces.Downstream} {
+			for name := range set {
+				services = append(services, regexp.QuoteMeta(name))
+			}
+		}
+		slices.Sort(services[1:])
+		selector = "service_name=~" + quote(strings.Join(services, "|"))
+		// The filter's id in full, as the lines have it. Hex digits in place of others: the query reads the same.
+		query = traceFilter.ReplaceAllString(query, `| trace_id="`+id+`"`)
+	}
+	query, _, err = enforceSelectors(query, selector, stage)
+	if err != nil {
+		l.refuse(w, r, caller, err.Error())
+		return
+	}
+	kept := only(values, "start", "end", "since", "time", "limit", "direction", "step", "interval")
+	kept.Set("query", query)
+	l.pass(w, r, caller, lokiAPI+endpoint, kept)
+}
+
+// traceFilter is how a query names its trace. Found anywhere in the text, a string's too: it only says which trace to
+// check, and the stage holds every line to that one.
+var traceFilter = regexp.MustCompile(`\|\s*trace_id\s*=\s*"([0-9a-fA-F]{1,32})"`)
+
+// fullTraceID is an id as log lines have it: lower case, with the leading zeros Tempo's search leaves out.
+func fullTraceID(id string) string {
+	return strings.Repeat("0", 32-len(id)) + strings.ToLower(id)
+}
+
+// maxTraceLogSpans caps the spans a stage lists: Loki refuses a query over 128 KiB.
+const maxTraceLogSpans = 4000
+
+// traceStage reads the trace and answers the pipeline stage that keeps the lines a viewer may read of it, or writes
+// the refusal.
+func (l *ViewerLoki) traceStage(w http.ResponseWriter, r *http.Request, caller, id string) (string, bool) {
+	fail := func(status int, why string, err error) (string, bool) {
+		l.Log.Warn("refused", "tenant", caller, "path", r.URL.Path, "reason", why, "error", err)
+		http.Error(w, why, status)
+		return "", false
+	}
+	resp, err := l.Traces.fetch(r, tracePath+id, nil)
+	if err != nil {
+		return fail(http.StatusBadGateway, "Tempo unreachable", err)
+	}
+	defer resp.Body.Close()
+	const none = "no trace with this id that you can read"
+	if resp.StatusCode == http.StatusNotFound {
+		return fail(http.StatusNotFound, none, nil)
+	}
+	var body map[string]any
+	if resp.StatusCode != http.StatusOK {
+		return fail(http.StatusBadGateway, "Tempo: "+resp.Status, nil)
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBody)).Decode(&body); err != nil {
+		return fail(http.StatusBadGateway, "unreadable upstream answer", err)
+	}
+	if !l.Traces.filterTrace(r, body) {
+		return fail(http.StatusNotFound, none, nil)
+	}
+	shown, count := map[string][]string{}, 0
+	trace, _ := body["trace"].(map[string]any)
+	resources, _ := trace["resourceSpans"].([]any)
+	for _, rs := range resources {
+		service := serviceName(rs)
+		if l.tenants.MatchString(service) {
+			continue
+		}
+		for _, span := range spansOf(rs) {
+			encoded, _ := span["spanId"].(string)
+			if spanID, err := base64.StdEncoding.DecodeString(encoded); err == nil && len(spanID) == 8 {
+				shown[service] = append(shown[service], hex.EncodeToString(spanID))
+				count++
+			}
+		}
+	}
+	if count > maxTraceLogSpans {
+		return fail(http.StatusBadRequest, "too large a trace for its logs", nil)
+	}
+	// Ends in a line filter that matches all, as the edge scope's does
+	stage := ` | trace_id="` + id + `" | (service_name=~` + quote("^(?:"+l.pattern+")$")
+	for _, service := range slices.Sorted(maps.Keys(shown)) {
+		stage += " or (service_name=" + quote(service) + ` and span_id=~"^(?:` + strings.Join(shown[service], "|") + `)$")`
+	}
+	return stage + `) |= ""`, true
+}
+
 var (
-	errSelector = errors.New("needs a stream selector {...}")
-	errLogQL    = errors.New("a brace, quote or comment (#) out of place")
+	errTraceFilter = errors.New(`name one trace: {...} | trace_id="..."`)
+	errSelector    = errors.New("needs a stream selector {...}")
+	errLogQL       = errors.New("a brace, quote or comment (#) out of place")
 )
 
 // enforceSelectors puts matcher first in every stream selector of a LogQL query, log or metric, and stage right after

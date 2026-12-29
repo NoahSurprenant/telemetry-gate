@@ -98,13 +98,24 @@ func main() {
 			os.Exit(2)
 		}
 		grafana := newPodResolver(*apiServer, *viewSelector, namespaces, kube, token)
+		tempo := func(u *url.URL) *ViewerTempo {
+			return &ViewerTempo{Tempo: Tempo{Gate: Gate{Upstream: u, Client: client, Tenants: grafana, Log: log}, Related: related, Hosts: hosts}, Viewer: viewer}
+		}
+		// The logs of a trace (/trace) are read with what Tempo says of it
+		var traces *ViewerTempo
+		if *tempoURL != "" {
+			u, err := url.Parse(*tempoURL)
+			if err != nil {
+				log.Error("bad upstream URL", "url", *tempoURL)
+				os.Exit(2)
+			}
+			traces = tempo(u)
+		}
 		vg := func(u *url.URL) Gate { return Gate{Upstream: u, Client: client, Tenants: grafana, Log: log} }
 		sides = append(sides,
-			side{*viewLoki, *lokiURL, func(u *url.URL) http.Handler { return &ViewerLoki{Gate: vg(u), Viewer: viewer} }},
+			side{*viewLoki, *lokiURL, func(u *url.URL) http.Handler { return &ViewerLoki{Gate: vg(u), Viewer: viewer, Traces: traces} }},
 			side{*viewProm, *prometheusURL, func(u *url.URL) http.Handler { return &ViewerPrometheus{Gate: vg(u), Viewer: viewer} }},
-			side{*viewTempo, *tempoURL, func(u *url.URL) http.Handler {
-				return &ViewerTempo{Tempo: Tempo{Gate: vg(u), Related: related, Hosts: hosts}, Viewer: viewer}
-			}})
+			side{*viewTempo, *tempoURL, func(u *url.URL) http.Handler { return tempo(u) }})
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
