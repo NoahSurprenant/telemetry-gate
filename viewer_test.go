@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -599,5 +600,64 @@ func TestViewerLokiAsksForNoLogsOfATooLargeTrace(t *testing.T) {
 	h, requests := traceLogs(t, body, 200)
 	if w := get(h, "/trace/loki/api/v1/query", grafanaIP, url.Values{"query": {`{} | trace_id="a"`}}); w.Code != 400 || len(*requests) != 0 {
 		t.Errorf("%d", w.Code)
+	}
+}
+
+func TestOnlyATracesLogsAreEverPosted(t *testing.T) {
+	long := strings.Repeat("9", 9000)
+	u, requests := upstream(t, 200, `{}`)
+	g, v := viewerGate(u), testViewer(t)
+	for _, c := range []struct {
+		h    http.Handler
+		path string
+	}{
+		{&ViewerTempo{Tempo{Gate: g}, v}, "/api/v2/search/tags"},
+		{&ViewerTempo{Tempo{Gate: g}, v}, "/api/v2/search/tag/span.x/values"},
+		{&ViewerTempo{Tempo{Gate: g}, v}, "/api/search"},
+		{&ViewerPrometheus{g, v}, "/app/api/v1/label/pod/values"},
+		{&ViewerLoki{Gate: g, Viewer: v}, "/app/loki/api/v1/labels"},
+	} {
+		*requests = nil
+		get(c.h, c.path, grafanaIP, url.Values{"q": {"{}"}, "limit": {long}})
+		if len(*requests) != 1 || (*requests)[0].Method != "GET" || !strings.Contains((*requests)[0].URL.RawQuery, "grif-") {
+			t.Errorf("%s: the filter isn't in a GET's query", c.path)
+		}
+	}
+	h, posted := traceLogs(t, twoTenantsTrace, 200)
+	get(h, "/trace/loki/api/v1/query_range", grafanaIP, url.Values{"query": {`{} | trace_id="a"`}})
+	if r := (*posted)[0]; r.Method != "POST" || r.URL.RawQuery != "" {
+		t.Errorf("a trace's logs: %s %s", r.Method, r.URL)
+	}
+}
+
+func TestEnforceTraceQLRefusesAServiceNameThatIsntTheResources(t *testing.T) {
+	// A search's answer says "service.name" for either, and the resource's decides whose a span is
+	for _, q := range []string{`{span.service.name = "x"}`, `{} | select(span.service.name)`} {
+		if _, err := EnforceTraceQL(q, "grif-test"); err == nil {
+			t.Errorf("%s: want refused", q)
+		}
+	}
+	for _, q := range []string{`{resource.service.name = "x"}`, `{} | select(resource.service.name)`, `{span.service.name.x = 1}`} {
+		if _, err := EnforceTraceQL(q, "grif-test"); err != nil {
+			t.Errorf("%s: %v", q, err)
+		}
+	}
+}
+
+func TestViewerLokiReadsATraceIDInBackticks(t *testing.T) {
+	h, requests := traceLogs(t, twoTenantsTrace, 200)
+	if w := get(h, "/trace/loki/api/v1/query", grafanaIP, url.Values{"query": {"{a=\"b\"} | trace_id = `a` | x=\"y\""}}); w.Code != 200 || len(*requests) != 1 {
+		t.Errorf("%d %s", w.Code, w.Body)
+	}
+}
+
+func TestAnAnswerThatFailsIsntLoggedAsPassed(t *testing.T) {
+	u, _ := upstream(t, 200, strings.Replace(twoTenantsTrace, `"startTimeUnixNano":"5"`, `"startTimeUnixNano":"nonsense"`, 1))
+	g := viewerGate(u)
+	var log strings.Builder
+	g.Log = slog.New(slog.NewTextHandler(&log, nil))
+	w := get(&ViewerTempo{Tempo{Gate: g}, testViewer(t)}, "/api/v2/traces/1", grafanaIP, nil, "Accept", "application/protobuf")
+	if w.Code != 502 || strings.Contains(log.String(), "passed") {
+		t.Errorf("%d %s", w.Code, log.String())
 	}
 }

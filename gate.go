@@ -73,19 +73,21 @@ func (g *Gate) refuse(w http.ResponseWriter, r *http.Request, tenant, why string
 
 const lokiEncoding = "X-Loki-Response-Encoding-Flags"
 
-// maxURLQuery: longer parameters go in a POST's form, which the backends' query endpoints read the same (a proxy in
-// front of one limits a URL to a few KB).
-const maxURLQuery = 4 << 10
-
 // fetch GETs the upstream path with the parameters.
 func (g *Gate) fetch(r *http.Request, path string, query url.Values) (*http.Response, error) {
+	return g.send(r, http.MethodGet, path, query)
+}
+
+// send is fetch by GET or POST. A POST has the parameters, the tenant's narrowing with them, in its form alone: only
+// for an endpoint known to read one (Loki's queries). Tempo answers a POST as if it had none, for every service.
+func (g *Gate) send(r *http.Request, method, path string, query url.Values) (*http.Response, error) {
 	u := *g.Upstream
 	u.Path = strings.TrimSuffix(u.Path, "/") + path
-	method, body := http.MethodGet, io.Reader(nil)
-	if encoded := query.Encode(); len(encoded) > maxURLQuery {
-		method, body = http.MethodPost, strings.NewReader(encoded)
+	var body io.Reader
+	if method == http.MethodPost {
+		body = strings.NewReader(query.Encode())
 	} else {
-		u.RawQuery = encoded
+		u.RawQuery = query.Encode()
 	}
 	req, err := http.NewRequestWithContext(r.Context(), method, u.String(), body)
 	if err != nil {
@@ -104,7 +106,12 @@ func (g *Gate) fetch(r *http.Request, path string, query url.Values) (*http.Resp
 
 // pass sends the upstream's answer on as it is.
 func (g *Gate) pass(w http.ResponseWriter, r *http.Request, tenant, path string, query url.Values) {
-	resp, err := g.fetch(r, path, query)
+	g.passAs(w, r, tenant, http.MethodGet, path, query)
+}
+
+// passAs is pass by GET or POST (send).
+func (g *Gate) passAs(w http.ResponseWriter, r *http.Request, tenant, method, path string, query url.Values) {
+	resp, err := g.send(r, method, path, query)
 	if err != nil {
 		g.Log.Error("upstream", "tenant", tenant, "path", path, "error", err)
 		http.Error(w, "upstream unreachable", http.StatusBadGateway)

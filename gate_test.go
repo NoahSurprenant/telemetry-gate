@@ -760,6 +760,7 @@ func upstream(t *testing.T, status int, body string) (*url.URL, *[]*http.Request
 	t.Helper()
 	var seen []*http.Request
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
 		seen = append(seen, r)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)

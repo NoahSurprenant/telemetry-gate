@@ -81,7 +81,9 @@ func (t *Tempo) trace(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	t.filter(w, r, tenant, r.URL.Path, only(r.URL.Query(), "start", "end"), func(body map[string]any) bool { return FilterTrace(body, tenant, t.Related, t.tenantHosts(r.Context(), tenant, body)) })
+	t.filter(w, r, tenant, r.URL.Path, only(r.URL.Query(), "start", "end"), func(body map[string]any) bool {
+		return FilterTrace(body, tenant, t.Related, t.tenantHosts(r.Context(), tenant, body))
+	})
 }
 
 // tenantHosts reads the tenant's hosts when the trace has edge spans to show; nil (so none shown) when they can't
@@ -166,10 +168,11 @@ func (t *Tempo) filterAs(w http.ResponseWriter, r *http.Request, tenant, path st
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	t.Log.Info("passed", "tenant", tenant, "path", path, "status", http.StatusOK)
 	if err := write(w, body); err != nil {
 		t.Log.Error("answer", "tenant", tenant, "path", path, "error", err)
+		return
 	}
+	t.Log.Info("passed", "tenant", tenant, "path", path, "status", http.StatusOK)
 }
 
 var (
@@ -177,8 +180,12 @@ var (
 	// Trace-level intrinsics and the parent scope reach outside the tenant's own spans.
 	// So do the names of the trace's root (not an attribute's: span.rootName).
 	outsideSpan = regexp.MustCompile(`(?i)\b(trace|parent)\s*[:.]|(^|[^.\w])root(Service)?Name\b`)
-	selectStage = regexp.MustCompile(`^\s*(?:\|\s*select\s*\(([^()]*)\))?\s*$`)
-	attribute   = regexp.MustCompile(`^\s*[A-Za-z0-9_.:\-]+\s*$`)
+	// A search's answer names attributes without their scope, and resource.service.name says there whose a span is
+	// (keepMatched): no other scope's may be asked for beside it.
+	errServiceName = errors.New("only resource.service.name, not another scope's service.name")
+	otherService   = regexp.MustCompile(`(?i)\b(span|event|link|instrumentation)\.service\.name([^\w.\-]|$)`)
+	selectStage    = regexp.MustCompile(`^\s*(?:\|\s*select\s*\(([^()]*)\))?\s*$`)
+	attribute      = regexp.MustCompile(`^\s*[A-Za-z0-9_.:\-]+\s*$`)
 )
 
 // EnforceTraceQL wraps the query's spanset filter as {resource.service.name="tenant" && (filter)}, so it matches the
@@ -199,6 +206,9 @@ func enforceTraceQL(query, condition string) (string, error) {
 	bare, ok := knownTraceQL(filter)
 	if !ok || outsideSpan.MatchString(bare) {
 		return "", errTraceQL
+	}
+	if otherService.MatchString(bare) || otherService.MatchString(rest) {
+		return "", errServiceName
 	}
 	m := selectStage.FindStringSubmatch(rest)
 	if m == nil {
@@ -595,7 +605,7 @@ func indexSpans(resources []any, related Related) spanGraph {
 	return g
 }
 
-func (g spanGraph) service(id string) string { return g.spans[id].service }
+func (g spanGraph) service(id string) string   { return g.spans[id].service }
 func (g spanGraph) of(service string) []string { return g.byService[service] }
 
 // descend marks, breadth first from queue, each child take accepts (not a shared id), and goes on from it.

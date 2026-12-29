@@ -305,7 +305,7 @@ func (l *ViewerLoki) traceLogs(w http.ResponseWriter, r *http.Request, endpoint 
 	query, id := values.Get("query"), ""
 	_, selectors, err := enforceSelectors(query, "", "")
 	for _, m := range traceFilter.FindAllStringSubmatch(query, -1) {
-		if found := fullTraceID(m[1]); id != "" && found != id {
+		if found := fullTraceID(m[1] + m[2]); id != "" && found != id {
 			err = errTraceFilter
 		} else {
 			id = found
@@ -320,7 +320,7 @@ func (l *ViewerLoki) traceLogs(w http.ResponseWriter, r *http.Request, endpoint 
 	}
 	selector, stage := "", ""
 	if selectors > 0 {
-		if stage, ok = l.traceStage(w, r, caller, id); !ok {
+		if stage, ok = l.traceStage(w, r, caller, id, selectors); !ok {
 			return
 		}
 		services := []string{l.pattern}
@@ -341,24 +341,25 @@ func (l *ViewerLoki) traceLogs(w http.ResponseWriter, r *http.Request, endpoint 
 	}
 	kept := only(values, "start", "end", "since", "time", "limit", "direction", "step", "interval")
 	kept.Set("query", query)
-	l.pass(w, r, caller, lokiAPI+endpoint, kept)
+	// By POST: a long list of spans is more than a proxy in front of Loki takes in a URL
+	l.passAs(w, r, caller, http.MethodPost, lokiAPI+endpoint, kept)
 }
 
 // traceFilter is how a query names its trace. Found anywhere in the text, a string's too: it only says which trace to
 // check, and the stage holds every line to that one.
-var traceFilter = regexp.MustCompile(`\|\s*trace_id\s*=\s*"([0-9a-fA-F]{1,32})"`)
+var traceFilter = regexp.MustCompile(`\|\s*trace_id\s*=\s*(?:"([0-9a-fA-F]{1,32})"|` + "`([0-9a-fA-F]{1,32})`)")
 
 // fullTraceID is an id as log lines have it: lower case, with the leading zeros Tempo's search leaves out.
 func fullTraceID(id string) string {
 	return strings.Repeat("0", 32-len(id)) + strings.ToLower(id)
 }
 
-// maxTraceLogSpans caps the spans a stage lists: Loki refuses a query over 128 KiB.
+// maxTraceLogSpans caps the spans a query's stages list (one after each selector): Loki refuses a query over 128 KiB.
 const maxTraceLogSpans = 4000
 
 // traceStage reads the trace and answers the pipeline stage that keeps the lines a viewer may read of it, or writes
 // the refusal.
-func (l *ViewerLoki) traceStage(w http.ResponseWriter, r *http.Request, caller, id string) (string, bool) {
+func (l *ViewerLoki) traceStage(w http.ResponseWriter, r *http.Request, caller, id string, selectors int) (string, bool) {
 	fail := func(status int, why string, err error) (string, bool) {
 		l.Log.Warn("refused", "tenant", caller, "path", r.URL.Path, "reason", why, "error", err)
 		http.Error(w, why, status)
@@ -399,7 +400,7 @@ func (l *ViewerLoki) traceStage(w http.ResponseWriter, r *http.Request, caller, 
 			}
 		}
 	}
-	if count > maxTraceLogSpans {
+	if count*selectors > maxTraceLogSpans {
 		return fail(http.StatusBadRequest, "too large a trace for its logs", nil)
 	}
 	// Ends in a line filter that matches all, as the edge scope's does
