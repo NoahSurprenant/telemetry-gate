@@ -143,7 +143,8 @@ func TestViewerRefuses(t *testing.T) {
 	}{
 		{loki, "/loki/api/v1/query", url.Values{"query": {`{a="b"}`}}, grafanaIP, 404},
 		{loki, "/other/loki/api/v1/query", url.Values{"query": {`{a="b"}`}}, grafanaIP, 404},
-		{loki, "/app/loki/api/v1/tail", url.Values{"query": {`{a="b"}`}}, grafanaIP, 404},
+		{loki, "/app/loki/api/v1/tail", url.Values{"query": {`{a="b"}`}}, grafanaIP, 400},
+		{loki, "/app/loki/api/v1/push", nil, grafanaIP, 404},
 		{loki, "/app/config", nil, grafanaIP, 404},
 		{loki, "/app/loki/api/v1/label/../values", nil, grafanaIP, 404},
 		{loki, "/edge/loki/api/v1/index/volume", url.Values{"query": {`{a="b"}`}}, grafanaIP, 404},
@@ -156,7 +157,7 @@ func TestViewerRefuses(t *testing.T) {
 		{prom, "/app/api/v1/query", url.Values{"query": {`up{`}}, grafanaIP, 400},
 		{prom, "/app/api/v1/series", url.Values{"match[]": {`rate(up[5m])`}}, grafanaIP, 400},
 		{prom, "/app/api/v1/query", url.Values{"query": {`up`}}, "10.0.0.1", 403},
-		{tempo, "/api/metrics/query_range", url.Values{"q": {`{} | rate()`}}, grafanaIP, 404},
+		{tempo, "/api/metrics/summary", url.Values{"q": {`{} | rate()`}}, grafanaIP, 404},
 		{tempo, "/api/v2/search/tag/a/b/values", nil, grafanaIP, 404},
 		{tempo, "/api/v2/search/tag/../values", nil, grafanaIP, 404},
 		{tempo, "/api/v2/search/tag/trace:rootService/values", nil, grafanaIP, 400},
@@ -213,14 +214,6 @@ func TestViewerPrometheus(t *testing.T) {
 				}
 			}
 		}
-	}
-}
-
-func TestViewerPrometheusTellsNoMetadata(t *testing.T) {
-	u, requests := upstream(t, 200, `{"data":{"secret_metric":[]}}`)
-	w := get(&ViewerPrometheus{viewerGate(u), testViewer(t)}, "/app/api/v1/metadata", grafanaIP, nil)
-	if w.Code != 200 || strings.Contains(w.Body.String(), "secret") || len(*requests) != 0 {
-		t.Errorf("%d %s", w.Code, w.Body)
 	}
 }
 

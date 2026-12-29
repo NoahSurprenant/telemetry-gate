@@ -43,6 +43,7 @@ func main() {
 		viewTenants   = flag.String("viewer-tenants", env("VIEWER_TENANTS", ""), "regexp of the tenants a viewer (Grafana) may read, on the viewer ports; unset turns those off")
 		viewSelector  = flag.String("viewer-pod-selector", env("VIEWER_POD_SELECTOR", "app.kubernetes.io/name=grafana"), "label selector a viewer's pod must match")
 		viewNamespace = flag.String("viewer-namespaces", env("VIEWER_NAMESPACES", "^monitoring$"), "regexp a viewer's namespace must match")
+		viewCallers   = flag.String("viewer-callers", env("VIEWER_CALLERS", ""), "comma-separated service or service:attribute=value: services whose spans under a tenant's a viewer sees without the tenant's own name on them, all of them or those with the attribute's value")
 		viewLoki      = flag.String("viewer-loki-listen", ":3101", "where the viewer's Loki side listens")
 		viewProm      = flag.String("viewer-prometheus-listen", ":9091", "where the viewer's Prometheus side listens")
 		viewTempo     = flag.String("viewer-tempo-listen", ":3201", "where the viewer's Tempo side listens")
@@ -88,8 +89,14 @@ func main() {
 			log.Error("bad -viewer-tenants", "error", err)
 			os.Exit(2)
 		}
-		if err := checkRelated(related, viewer.tenants); err != nil {
-			log.Error("bad -edge-services or -downstream-services", "error", err)
+		callers, err := readCallers(*viewCallers)
+		if err != nil {
+			log.Error("bad -viewer-callers", "error", err)
+			os.Exit(2)
+		}
+		viewed := related.forViewer(callers)
+		if err := checkRelated(viewed, viewer.tenants); err != nil {
+			log.Error("bad -edge-services, -downstream-services or -viewer-callers", "error", err)
 			os.Exit(2)
 		}
 		namespaces, err := regexp.Compile(*viewNamespace)
@@ -99,7 +106,7 @@ func main() {
 		}
 		grafana := newPodResolver(*apiServer, *viewSelector, namespaces, kube, token)
 		tempo := func(u *url.URL) *ViewerTempo {
-			return &ViewerTempo{Tempo: Tempo{Gate: Gate{Upstream: u, Client: client, Tenants: grafana, Log: log}, Related: related, Hosts: hosts}, Viewer: viewer}
+			return &ViewerTempo{Tempo: Tempo{Gate: Gate{Upstream: u, Client: client, Tenants: grafana, Log: log}, Related: viewed, Hosts: hosts}, Viewer: viewer}
 		}
 		// The logs of a trace (/trace) are read with what Tempo says of it
 		var traces *ViewerTempo

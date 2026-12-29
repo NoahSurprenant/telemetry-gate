@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"regexp"
@@ -36,6 +37,57 @@ type Related struct {
 	// caller proved (the Halo gateway's grunt.api_key: the name of the API key it was called with). Unset, no
 	// downstream span is kept: a tenant writes its own span ids, so being under one proves nothing.
 	Caller string
+	// Callers: for a viewer, who may read every tenant, the services (Downstream too) whose spans are known to be some
+	// tenant's call without naming which: by an attribute's value (a key or an account the tenants share), or by being
+	// under a tenant's span alone (a zero rule), for a service only the tenants can reach. Never for a tenant.
+	Callers map[string][]callerRule
+}
+
+// callerRule: the span's attribute (a string) has the value; the zero one holds for every span.
+type callerRule struct{ attribute, value string }
+
+// readCallers reads a comma-separated list of service or service:attribute=value.
+func readCallers(list string) (map[string][]callerRule, error) {
+	callers := map[string][]callerRule{}
+	for item := range setOf(list) {
+		service, proof, has := strings.Cut(item, ":")
+		attribute, value, _ := strings.Cut(proof, "=")
+		if service == "" || has && (attribute == "" || value == "") {
+			return nil, fmt.Errorf("%q is not service or service:attribute=value", item)
+		}
+		callers[service] = append(callers[service], callerRule{attribute, value})
+	}
+	return callers, nil
+}
+
+// forViewer is related with the services a viewer knows the tenants' calls to by callers.
+func (r Related) forViewer(callers map[string][]callerRule) Related {
+	r.Callers = callers
+	downstream := maps.Clone(r.Downstream)
+	if downstream == nil {
+		downstream = map[string]bool{}
+	}
+	for service := range callers {
+		downstream[service] = true
+	}
+	r.Downstream = downstream
+	return r
+}
+
+// proof says what a span says of its caller by its service's rules: proven a tenant's, or disproven (it has a rule's
+// attribute, with another value), or neither.
+func (r Related) proof(service string, span map[string]any) (proven, disproven bool) {
+	for _, rule := range r.Callers[service] {
+		value := ""
+		if rule.attribute != "" {
+			value = spanAttribute(span, rule.attribute)
+		}
+		if value == rule.value {
+			return true, false
+		}
+		disproven = disproven || value != ""
+	}
+	return false, disproven
 }
 
 const tracePath = "/api/v2/traces/"
@@ -120,7 +172,8 @@ func checkRelated(related Related, namespaces *regexp.Regexp) error {
 			return fmt.Errorf("%s is both an edge and a downstream service", name)
 		}
 	}
-	if len(related.Downstream) > 0 && related.Caller == "" {
+	unruled := func(service string) bool { return len(related.Callers[service]) == 0 }
+	if related.Caller == "" && slices.ContainsFunc(slices.Collect(maps.Keys(related.Downstream)), unruled) {
 		return errors.New("downstream services need a caller attribute (-downstream-caller-attribute): being under a tenant's span proves nothing")
 	}
 	for _, set := range []map[string]bool{related.Edge, related.Downstream} {
@@ -178,8 +231,8 @@ func (t *Tempo) filterAs(w http.ResponseWriter, r *http.Request, tenant, path st
 var (
 	errTraceQL = errors.New("only a single spanset filter {...}, optionally | select(attributes)")
 	// Trace-level intrinsics and the parent scope reach outside the tenant's own spans.
-	// So do the names of the trace's root (not an attribute's: span.rootName).
-	outsideSpan = regexp.MustCompile(`(?i)\b(trace|parent)\s*[:.]|(^|[^.\w])root(Service)?Name\b`)
+	// So do the names of the trace's root, its duration and the count of a span's children (not an attribute's: span.rootName).
+	outsideSpan = regexp.MustCompile(`(?i)\b(trace|parent)\s*[:.]|(^|[^.\w])(root(Service)?Name|traceDuration|childCount)\b`)
 	// A search's answer names attributes without their scope, and resource.service.name says there whose a span is
 	// (keepMatched): no other scope's may be asked for beside it.
 	errServiceName = errors.New("only resource.service.name, not another scope's service.name")
@@ -197,28 +250,17 @@ func EnforceTraceQL(query, tenant string) (string, error) {
 
 // enforceTraceQL is EnforceTraceQL with the condition every matched span must meet.
 func enforceTraceQL(query, condition string) (string, error) {
-	query = strings.TrimSpace(query)
-	end, ok := scanBraces(query)
-	if !ok {
-		return "", errTraceQL
-	}
-	filter, rest := strings.TrimSpace(query[1:end]), query[end+1:]
-	bare, ok := knownTraceQL(filter)
-	if !ok || outsideSpan.MatchString(bare) {
-		return "", errTraceQL
-	}
-	if otherService.MatchString(bare) || otherService.MatchString(rest) {
-		return "", errServiceName
+	out, rest, err := enforceSpanset(query, condition)
+	if err != nil {
+		return "", err
 	}
 	m := selectStage.FindStringSubmatch(rest)
 	if m == nil {
 		return "", errTraceQL
 	}
-	enforced := condition
-	if filter != "" {
-		enforced += " && (" + filter + ")"
+	if otherService.MatchString(rest) {
+		return "", errServiceName
 	}
-	out := "{" + enforced + "}"
 	if m[1] != "" || strings.Contains(rest, "select") {
 		attrs := strings.Split(m[1], ",")
 		for i, a := range attrs {
@@ -230,6 +272,27 @@ func enforceTraceQL(query, condition string) (string, error) {
 		out += " | select(" + strings.Join(attrs, ", ") + ")"
 	}
 	return out, nil
+}
+
+// enforceSpanset puts the condition in the spanset filter a query starts with, and answers it and what follows it.
+func enforceSpanset(query, condition string) (spanset, rest string, err error) {
+	query = strings.TrimSpace(query)
+	end, ok := scanBraces(query)
+	if !ok {
+		return "", "", errTraceQL
+	}
+	filter := strings.TrimSpace(query[1:end])
+	bare, ok := knownTraceQL(filter)
+	if !ok || outsideSpan.MatchString(bare) {
+		return "", "", errTraceQL
+	}
+	if otherService.MatchString(bare) {
+		return "", "", errServiceName
+	}
+	if filter != "" {
+		condition += " && (" + filter + ")"
+	}
+	return "{" + condition + "}", query[end+1:], nil
 }
 
 // knownTraceQL reads a spanset's filter as Tempo does and answers it without its strings' contents; not ok for anything
@@ -451,7 +514,14 @@ func (g spanGraph) showRelated(shown map[string]bool, tenant string, related Rel
 		}
 	}
 	g.descend(downQueue, shown, func(child string) bool {
-		if related.Caller == "" || !related.Downstream[g.service(child)] {
+		if !related.Downstream[g.service(child)] {
+			return false
+		}
+		// The tenant's own name on it, or a viewer's proof that it is some tenant's
+		if related.Caller != "" && g.spans[child].caller == tenant || g.spans[child].proven {
+			return true
+		}
+		if related.Caller == "" && len(related.Callers) == 0 || g.spans[child].disproven {
 			return false
 		}
 		// Each hop names the tenant or no one (the gateway's own inner spans); the first one, under the tenant's span,
@@ -460,7 +530,9 @@ func (g spanGraph) showRelated(shown map[string]bool, tenant string, related Rel
 		if g.service(g.spans[child].parent) == tenant {
 			return caller == tenant
 		}
-		return caller == "" || caller == tenant
+		// An unnamed inner hop is its service's own, but for a service known by a rule: from another, it needs the proof
+		inner := g.service(g.spans[child].parent) == g.service(child) || len(related.Callers[g.service(child)]) == 0
+		return caller == "" && inner || caller == tenant
 	})
 }
 
@@ -577,7 +649,11 @@ type spanGraph struct {
 // spanRef is a span as the filter sees it: host is the server.address it names, when that is a host name (Cloudflare's
 // request, Traefik's router; not Traefik's proxying, which names the pod's address).
 // caller is the value of Related.Caller on it (a downstream service's record of who called it).
-type spanRef struct{ parent, service, kind, host, caller string }
+// proven and disproven are what Related.Callers says of it.
+type spanRef struct {
+	parent, service, kind, host, caller string
+	proven, disproven                   bool
+}
 
 func indexSpans(resources []any, related Related) spanGraph {
 	g := spanGraph{spans: map[string]spanRef{}, children: map[string][]string{}, shared: map[string]bool{}, byService: map[string][]string{}}
@@ -597,7 +673,8 @@ func indexSpans(resources []any, related Related) spanGraph {
 			if related.Caller != "" && related.Downstream[service] {
 				caller = spanAttribute(span, related.Caller)
 			}
-			g.spans[id] = spanRef{parent, service, kind, hostOf(span, kind), caller}
+			proven, disproven := related.proof(service, span)
+			g.spans[id] = spanRef{parent, service, kind, hostOf(span, kind), caller, proven, disproven}
 			g.children[parent] = append(g.children[parent], id)
 			g.byService[service] = append(g.byService[service], id)
 		}
