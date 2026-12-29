@@ -59,3 +59,32 @@ previews share one key (grif-previews, not their namespace), so a preview sees n
 Spans come from every service in a trace, a tenant's included, so a span id two spans share links nothing: one
 could otherwise reuse another's id to sit under or over its spans. With neither setting, a trace keeps only the
 tenant's spans.
+
+## Viewers
+
+A person reading through Grafana isn't a tenant's pod, and may read several tenants. `VIEWER_TENANTS` (a regexp of
+whole tenant names, ex. `grif-(prod|staging|test|pr-[0-9]+)`; one that matches the empty string is refused) opens three
+more ports for them. Only a pod matching `VIEWER_POD_SELECTOR` (default `app.kubernetes.io/name=grafana`) in a namespace
+matching `VIEWER_NAMESPACES` (default `^monitoring$`) may call: whoever can point that Grafana's datasources elsewhere, or
+use the others it has, is not held by this, so give the person an organization of their own and no more than Editor in it.
+
+| Port | Backend | Allowed |
+|---|---|---|
+| 9091 | Prometheus, under `/<scope>` | queries, exemplars, label and series lookups (`match[]` narrowed, added when missing), build info; metadata answers empty |
+| 3101 | Loki, under `/<scope>` | log and metric queries, label and series lookups, index stats and volume, detected fields |
+| 3201 | Tempo | search and traces as above for every tenant, attribute names and values, `/api/echo`; a trace also as protobuf (`Accept: application/protobuf`), the only form Grafana's datasource reads |
+
+One selector can't ask for "either label", so each way telemetry names its tenant is a scope, a datasource each:
+
+| Scope | Narrowed by |
+|---|---|
+| `app` | `k8s_namespace_name`: what the tenants' pods send over OTLP |
+| `cluster` | `namespace`: pod output and scraped metrics |
+| `trace` (Loki) | one trace, named in the query (`{...} \| trace_id="..."`): the tenants' lines, and an edge or downstream service's that carry the id of a span the trace shows (OTLP logs' `span_id`). Queries only; a trace without the tenants' spans is a 404 |
+| `edge` | Traefik's requests to the tenants' IngressRoutes: `service` (`<namespace>-...@kubernetescrd`) on metrics, `KubernetesIngressRouteNamespace` on its access log (OTLP), as a stage right after the selector, so a range must come last. A metric's service name doesn't say where the namespace ends: have no namespace named `<tenant>-...` that viewers shouldn't see. No index stats or volume (they count before any stage); label lookups tell Traefik's own streams' labels |
+
+Every stream selector of a LogQL query is narrowed: outside strings a brace is always a selector's. Comments are refused
+(on every port, in TraceQL too: the backends skip them, quotes included, so one could hide a brace).
+A TraceQL filter, on every port, may hold only what the gate reads as Tempo does (balanced parentheses, operators, strings,
+plain names and values), and a search answer keeps only matched spans whose service is the caller's to read.
+Attribute values ignore the query's other filters: Tempo leaves out what it can't use of them, so only the tenants' is sent.
