@@ -14,7 +14,9 @@ import (
 	"regexp"
 	"regexp/syntax"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
@@ -207,28 +209,53 @@ func (p *ViewerPrometheus) metadata(w http.ResponseWriter, r *http.Request, call
 		p.refuse(w, r, caller, err.Error())
 		return
 	}
+	// What the scope has now: not a search of all Prometheus keeps
+	recent := strconv.FormatInt(time.Now().Add(-6*time.Hour).Unix(), 10)
 	var names struct{ Data []string }
 	var all struct{ Data map[string]any }
-	if !read("/api/v1/label/__name__/values", url.Values{"match[]": {selector}}, &names) || !read(path, query, &all) {
+	if !read("/api/v1/label/__name__/values", url.Values{"match[]": {selector}, "start": {recent}}, &names) || !read(path, query, &all) {
 		return
 	}
-	mine := map[string]bool{}
-	for _, name := range names.Data {
-		mine[name] = true
-		// A family's series have a suffix its metadata doesn't
-		for _, suffix := range []string{"_bucket", "_count", "_sum", "_total", "_created", "_info"} {
-			if family, ok := strings.CutSuffix(name, suffix); ok {
-				mine[family] = true
-			}
-		}
-	}
-	maps.DeleteFunc(all.Data, func(name string, _ any) bool { return !mine[name] })
+	keepDescribed(all.Data, names.Data)
 	if all.Data == nil {
 		all.Data = map[string]any{}
 	}
 	p.Log.Info("passed", "tenant", caller, "path", path, "status", http.StatusOK)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": all.Data})
+}
+
+// familySuffixes: the endings of a family's series, which its metadata's name doesn't have, and its types.
+var familySuffixes = map[string][]string{
+	"_bucket": {"histogram", "gaugehistogram"}, "_count": {"histogram", "summary"}, "_sum": {"histogram", "summary"},
+	"_total": {"counter"}, "_created": {"counter", "histogram", "summary"}, "_info": {"info"},
+}
+
+// keepDescribed keeps of the metadata what describes the named metrics: by their name, or as a series of a family. Not
+// a family their name only looks like (a gauge queue_count beside another app's gauge queue).
+func keepDescribed(all map[string]any, names []string) {
+	kind := func(name string) string {
+		entries, _ := all[name].([]any)
+		if len(entries) == 0 {
+			return ""
+		}
+		entry, _ := entries[0].(map[string]any)
+		kind, _ := entry["type"].(string)
+		return kind
+	}
+	mine := map[string]bool{}
+	for _, name := range names {
+		if _, own := all[name]; own {
+			mine[name] = true
+			continue
+		}
+		for suffix, kinds := range familySuffixes {
+			if family, ok := strings.CutSuffix(name, suffix); ok && slices.Contains(kinds, kind(family)) {
+				mine[family] = true
+			}
+		}
+	}
+	maps.DeleteFunc(all, func(name string, _ any) bool { return !mine[name] })
 }
 
 // enforceSelector adds the matchers to one series selector; "" and {} select all of the scope.
@@ -350,6 +377,9 @@ func (l *ViewerLoki) tail(w http.ResponseWriter, r *http.Request, caller, path s
 			p.Out.URL, p.Out.Host = &u, u.Host
 			// The handshake's headers alone: no cookie, credentials or Loki tenant of the caller's
 			maps.DeleteFunc(p.Out.Header, func(name string, _ []string) bool {
+				if name == http.CanonicalHeaderKey(lokiEncoding) && r.Header.Get(name) == "categorize-labels" {
+					return false
+				}
 				return name != "Connection" && name != "Upgrade" && !strings.HasPrefix(name, "Sec-Websocket-")
 			})
 		},
@@ -623,7 +653,7 @@ func (t *ViewerTempo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // cut to the largest or smallest, compared to a number, with hints. Not compare(), which takes a filter of its own, nor
 // arithmetic between queries.
 var metricsStage = func() *regexp.Regexp {
-	const attr, number = `[A-Za-z0-9_.:\-]+`, `-?[0-9.]+[a-z]*`
+	const attr, number = `[A-Za-z0-9_.:\-]+`, `-?(?:[0-9.]+(?:[a-z]+|µs)?)+`
 	const hint = `(?:exemplars|sample|most_recent)\s*=\s*(?:true|false|[0-9.]+)`
 	const function = `(?:(?:rate|count_over_time)\s*\(\s*\)` +
 		`|(?:min|max|avg|sum|histogram)_over_time\s*\(\s*` + attr + `\s*\)` +

@@ -43,7 +43,7 @@ type Related struct {
 	Callers map[string][]callerRule
 }
 
-// callerRule: the span's attribute has the value; the zero one holds for every span.
+// callerRule: the span's attribute (a string) has the value; the zero one holds for every span.
 type callerRule struct{ attribute, value string }
 
 // readCallers reads a comma-separated list of service or service:attribute=value.
@@ -172,7 +172,8 @@ func checkRelated(related Related, namespaces *regexp.Regexp) error {
 			return fmt.Errorf("%s is both an edge and a downstream service", name)
 		}
 	}
-	if len(related.Downstream) > 0 && related.Caller == "" {
+	unruled := func(service string) bool { return len(related.Callers[service]) == 0 }
+	if related.Caller == "" && slices.ContainsFunc(slices.Collect(maps.Keys(related.Downstream)), unruled) {
 		return errors.New("downstream services need a caller attribute (-downstream-caller-attribute): being under a tenant's span proves nothing")
 	}
 	for _, set := range []map[string]bool{related.Edge, related.Downstream} {
@@ -230,8 +231,8 @@ func (t *Tempo) filterAs(w http.ResponseWriter, r *http.Request, tenant, path st
 var (
 	errTraceQL = errors.New("only a single spanset filter {...}, optionally | select(attributes)")
 	// Trace-level intrinsics and the parent scope reach outside the tenant's own spans.
-	// So do the names of the trace's root (not an attribute's: span.rootName).
-	outsideSpan = regexp.MustCompile(`(?i)\b(trace|parent)\s*[:.]|(^|[^.\w])root(Service)?Name\b`)
+	// So do the names of the trace's root, its duration and the count of a span's children (not an attribute's: span.rootName).
+	outsideSpan = regexp.MustCompile(`(?i)\b(trace|parent)\s*[:.]|(^|[^.\w])(root(Service)?Name|traceDuration|childCount)\b`)
 	// A search's answer names attributes without their scope, and resource.service.name says there whose a span is
 	// (keepMatched): no other scope's may be asked for beside it.
 	errServiceName = errors.New("only resource.service.name, not another scope's service.name")
@@ -529,7 +530,9 @@ func (g spanGraph) showRelated(shown map[string]bool, tenant string, related Rel
 		if g.service(g.spans[child].parent) == tenant {
 			return caller == tenant
 		}
-		return caller == "" || caller == tenant
+		// An unnamed inner hop is its service's own, but for a service known by a rule: from another, it needs the proof
+		inner := g.service(g.spans[child].parent) == g.service(child) || len(related.Callers[g.service(child)]) == 0
+		return caller == "" && inner || caller == tenant
 	})
 }
 

@@ -75,7 +75,7 @@ use the others it has, is not held by this, so give the person an organization o
 | 3201 | Tempo | search and traces as above for every tenant, attribute names and values, metrics queries (`{...} \| rate() by (...)` and the other functions of one spanset; not `compare()` or arithmetic between queries), `/api/echo`; a trace also as protobuf (`Accept: application/protobuf`), the only form Grafana's datasource reads |
 
 `VIEWER_CALLERS` (comma-separated `service` or `service:attribute=value`): downstream services whose spans under a tenant's a
-viewer also sees without that tenant's own name on them. With an attribute, when it has the value: a key or an account the
+viewer also sees without that tenant's own name on them. With an attribute (a string), when it has the value: a key or an account the
 tenants share, which proves a tenant made the call and not which. Alone, always: only for a service nothing but the tenants
 can reach. A viewer may read every tenant, so "some tenant's" is enough; on the tenants' own ports these change nothing.
 

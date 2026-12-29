@@ -96,7 +96,7 @@ func main() {
 		}
 		viewed := related.forViewer(callers)
 		if err := checkRelated(viewed, viewer.tenants); err != nil {
-			log.Error("bad -edge-services or -downstream-services", "error", err)
+			log.Error("bad -edge-services, -downstream-services or -viewer-callers", "error", err)
 			os.Exit(2)
 		}
 		namespaces, err := regexp.Compile(*viewNamespace)

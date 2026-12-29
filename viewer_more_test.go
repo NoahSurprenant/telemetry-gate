@@ -153,6 +153,9 @@ func TestViewerPrometheusDescribesOnlyMetricsOfTheScope(t *testing.T) {
 			return
 		}
 		match = r.URL.Path + " " + r.URL.Query().Get("match[]")
+		if r.URL.Query().Get("start") == "" {
+			t.Error("names of all time")
+		}
 		io.WriteString(w, `{"status":"success","data":["mine","lat_bucket","lat_count"]}`)
 	}))
 	defer srv.Close()
@@ -189,7 +192,7 @@ func TestViewerLokiTails(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { conn.Close() })
-		io.WriteString(conn, "GET "+path+"?"+url.Values{"query": {query}, "limit": {"5"}, "evil": {"1"}}.Encode()+" HTTP/1.1\r\nHost: x\r\nCookie: secret\r\nX-Scope-OrgID: evil\r\nSec-WebSocket-Key: k\r\n"+upgrade+"\r\n")
+		io.WriteString(conn, "GET "+path+"?"+url.Values{"query": {query}, "limit": {"5"}, "evil": {"1"}}.Encode()+" HTTP/1.1\r\nHost: x\r\nCookie: secret\r\nX-Scope-OrgID: evil\r\nSec-WebSocket-Key: k\r\nX-Loki-Response-Encoding-Flags: categorize-labels\r\n"+upgrade+"\r\n")
 		r := bufio.NewReader(conn)
 		resp, err := http.ReadResponse(r, nil)
 		if err != nil {
@@ -208,7 +211,7 @@ func TestViewerLokiTails(t *testing.T) {
 	if seen.URL.Path != "/loki/api/v1/tail" || !strings.HasPrefix(q.Get("query"), `{service_name="traefik"} | KubernetesIngressRouteNamespace=~`) || q.Get("limit") != "5" || q.Has("evil") {
 		t.Errorf("upstream got %s", seen.URL)
 	}
-	if seen.Header.Get("Cookie") != "" || seen.Header.Get("X-Scope-OrgID") != "" || seen.Header.Get("Sec-WebSocket-Key") != "k" {
+	if seen.Header.Get("Cookie") != "" || seen.Header.Get("X-Scope-OrgID") != "" || seen.Header.Get("Sec-WebSocket-Key") != "k" || seen.Header.Get(lokiEncoding) != "categorize-labels" {
 		t.Errorf("headers %v", seen.Header)
 	}
 	seen = nil
@@ -234,5 +237,54 @@ func TestARuleForSharedCallsLeavesTheTenantsOwnNamedOnes(t *testing.T) {
 	// h3 names another tenant than the one it is under: no call of that one's
 	if got := strings.Join(namesIn(body), " "); got != "g1 h1 h2" {
 		t.Errorf("%s", got)
+	}
+}
+
+func TestCheckRelatedTakesServicesKnownByARuleAlone(t *testing.T) {
+	callers, _ := readCallers("render")
+	if err := checkRelated(Related{}.forViewer(callers), testViewer(t).tenants); err != nil {
+		t.Error(err)
+	}
+	if err := checkRelated(Related{Downstream: map[string]bool{"gateway": true}}.forViewer(callers), testViewer(t).tenants); err == nil {
+		t.Error("a service without a rule needs the caller attribute")
+	}
+}
+
+func TestAnInnerHopToAnotherServiceNeedsItsOwnProof(t *testing.T) {
+	callers, _ := readCallers("render,claude:workspace.id=w1")
+	var body map[string]any
+	json.Unmarshal([]byte(`{"trace":{"resourceSpans":[`+svc("grif-pr-7", sp("g1", "", "", ""))+","+svc("render", sp("r1", "g1", "", ""))+","+
+		svc("claude", sp("c1", "r1", "", "")+","+sp("c2", "r1", "workspace.id", "w1")+","+sp("c3", "c2", "", ""))+`]}}`), &body)
+	h := &ViewerTempo{Tempo{Gate: viewerGate(&url.URL{}), Related: Related{}.forViewer(callers)}, testViewer(t)}
+	h.filterTrace(httptest.NewRequest("GET", "/", nil), body)
+	if got := strings.Join(namesIn(body), " "); got != "c2 c3 g1 r1" {
+		t.Errorf("%s", got)
+	}
+}
+
+func TestTraceQLRefusesWholeTracesIntrinsics(t *testing.T) {
+	for _, q := range []string{`{} | max_over_time(traceDuration) by (name)`, `{traceDuration > 1s} | rate()`, `{} | rate() by (childCount)`} {
+		if got, err := enforceTraceQLMetrics(q, "x"); err == nil {
+			t.Errorf("%s: want refused, got %s", q, got)
+		}
+	}
+	for _, q := range []string{`{} | avg_over_time(duration) > 1m30s`, `{} | max_over_time(duration) > 500µs`, `{span.traceDuration = 1} | rate()`} {
+		if _, err := enforceTraceQLMetrics(q, "x"); err != nil {
+			t.Errorf("%s: %v", q, err)
+		}
+	}
+}
+
+func TestMetadataKeepsAFamilyOnlyByASeriesOfIt(t *testing.T) {
+	all := map[string]any{}
+	json.Unmarshal([]byte(`{"queue":[{"type":"gauge"}],"queue_count":[{"type":"gauge"}],"lat":[{"type":"histogram"}],"hits":[{"type":"counter"}],"jobs":[{"type":"gauge"}],"build":[{"type":"info"}]}`), &all)
+	keepDescribed(all, []string{"queue_count", "lat_bucket", "hits_total", "jobs_total", "build_info"})
+	var got []string
+	for name := range all {
+		got = append(got, name)
+	}
+	slices.Sort(got)
+	if strings.Join(got, " ") != "build hits lat queue_count" {
+		t.Errorf("%v", got)
 	}
 }
